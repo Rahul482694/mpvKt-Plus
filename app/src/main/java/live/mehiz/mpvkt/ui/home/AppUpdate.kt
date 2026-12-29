@@ -77,7 +77,7 @@ internal suspend fun checkForAppUpdate(
   checkedThisProcess = true
   try {
     val conn = URL(
-      "https://api.github.com/repos/Rahul482694/mpvKt/releases/latest",
+      "https://api.github.com/repos/Rahul482694/mpvKt-Plus/releases/latest",
     ).openConnection() as HttpURLConnection
     conn.connectTimeout = 15_000
     conn.readTimeout = 15_000

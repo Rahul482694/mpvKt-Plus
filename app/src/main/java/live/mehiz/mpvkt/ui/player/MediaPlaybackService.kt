@@ -250,6 +250,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     fileLoaded = false
     playIntent = intent
     playerManager.thumbnailer.sourceUri = intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    playerManager.wyzie.onNewVideo(intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM))
     // headers and the separate audio track must be in place before mpv opens the stream
     applyStreamOptions(intent)
     if (hasSurface) mpv.command("loadfile", path) else pendingFile = path
@@ -669,6 +670,11 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
           )
         }
       }
+    }
+    // downloaded subtitle beside the video (or remembered from before) loads again on reopen;
+    // skipped when the picker already handed subtitles over in the intent extras
+    if (intent.extras?.containsKey("subs") != true) {
+      ioScope.launch { playerManager.wyzie.autoLoadForCurrentVideo() }
     }
     val name = fileName
     ioScope.launch { loadVideoPlaybackState(name) }

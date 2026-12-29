@@ -222,8 +222,16 @@ fun WyzieSubtitlesSheet(
                   busyId = sub.id
                   error = null
                   try {
-                    wyzie.downloadAndLoad(sub, mediaTitle)
-                    Toast.makeText(context, R.string.wyzie_subtitle_loaded, Toast.LENGTH_SHORT).show()
+                    val saved = wyzie.downloadAndLoad(sub, mediaTitle)
+                    Toast.makeText(
+                      context,
+                      if (saved.besideVideo) {
+                        "Subtitle saved beside video: ${saved.file.name}"
+                      } else {
+                        "Couldn't save beside the video. Saved in app folder: ${saved.file.absolutePath}"
+                      },
+                      Toast.LENGTH_LONG,
+                    ).show()
                     onDismissRequest()
                   } catch (e: Exception) {
                     error = e.message ?: downloadFailed
