@@ -50,7 +50,13 @@ jobs:
           MPVKT_STORE_PASSWORD: ${{ secrets.MPVKT_STORE_PASSWORD }}
           MPVKT_KEY_ALIAS: ${{ secrets.MPVKT_KEY_ALIAS }}
           MPVKT_KEY_PASSWORD: ${{ secrets.MPVKT_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon --stacktrace assembleRelease assembleDebug
+        run: |
+          set +e
+          set -o pipefail
+          if ! ./gradlew --no-daemon --stacktrace assembleRelease assembleDebug 2>&1 | tee gradle-build.log; then
+            grep -E 'e: file|FAILED|What went wrong' gradle-build.log | sed 's/^/::error::/'
+            exit 1
+          fi
 
       - name: Show what was built
         run: |
