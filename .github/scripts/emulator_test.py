@@ -574,17 +574,25 @@ def main():
             )
             check_no_overflow("subtitle-preferences")
             back(2)
-        # yt-dlp settings: version, channel, update button.
+        # yt-dlp settings: version, channel, then scroll for update button
+        # (now clipped cleanly above the navigation bar instead of bleeding behind it).
         if tap_text_scroll("preferences", "yt-dlp", wait=3):
             time.sleep(3)
             tree = dump("ytdlp-preferences")
-            record(
-                "yt-dlp settings open",
+            has_top = (
                 find(tree, text="Current version", contains=True) is not None
                 and find(tree, text="Nightly", contains=True) is not None
                 and find(tree, text="Stable", contains=True) is not None
-                and find(tree, text="Update yt-dlp now") is not None,
             )
+            has_update = find(tree, text="Update yt-dlp now") is not None
+            if not has_update:
+                width, height = screen_size()
+                adb("shell", "input", "swipe", str(width // 2), str(height * 3 // 4),
+                    str(width // 2), str(height // 4), "400")
+                time.sleep(1)
+                tree_bottom = dump("ytdlp-preferences-bottom")
+                has_update = find(tree_bottom, text="Update yt-dlp now") is not None
+            record("yt-dlp settings open", has_top and has_update)
             check_no_overflow("ytdlp-preferences")
             back(2)
         if tap_text_scroll("preferences", "About", wait=3):
@@ -616,22 +624,21 @@ def main():
             tap_node(got_it)
             time.sleep(2)
         tree = dump("player-controls")
+        sub_node = find(tree, desc="Subtitles")
         top = small_top_clickables(tree)
-        if len(top) < 4:
+        if sub_node is None and len(top) < 4:
             width, height = screen_size()
             # Player is landscape: centre of the swapped dimensions.
             adb("shell", "input", "tap", str(height // 2), str(width // 2))
             time.sleep(2)
             tree = dump("player-controls")
+            sub_node = find(tree, desc="Subtitles")
             top = small_top_clickables(tree)
         check_no_overflow("player-controls")
-        if len(top) >= 4:
+        if sub_node is not None or len(top) >= 4:
             # Subtitles button by its content description (v1.1.10);
-            # positional fallback: decoder, subtitles, audio, quality,
-            # more (quality was added in v1.1.9, shifting the old index).
-            tree = dump("player-controls")
-            node = find(tree, desc="Subtitles")
-            tap_node(node if node is not None else top[-4])
+            # positional fallback: decoder, subtitles, audio, quality, more.
+            tap_node(sub_node if sub_node is not None else top[-4])
             time.sleep(3)
             check_text("subtitle-sheet", "Download subtitles")
             check_no_overflow("subtitle-sheet")
