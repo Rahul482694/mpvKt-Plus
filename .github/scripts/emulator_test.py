@@ -215,10 +215,33 @@ def small_top_clickables(tree):
     return sorted(found, key=lambda n: bounds(n)[0])
 
 
+def dismiss_anr(prefix="anr"):
+    # Software-rendered CI emulators (especially API 35) occasionally show
+    # "Quickstep isn't responding" over our app. Dismiss non-app ANRs, but
+    # fail loudly if our own app ever ANRs.
+    for _ in range(3):
+        tree = dump(f"{prefix}-check")
+        anr = find(tree, text="isn't responding", contains=True)
+        if anr is None:
+            return
+        msg = anr.get("text") or ""
+        if "mpvkt" in msg.casefold():
+            record("app not ANR", False, msg)
+            return
+        print(f"Dismissing system ANR dialog: {msg}", flush=True)
+        wait_btn = find(tree, text="Wait") or find(tree, text="Close app")
+        if wait_btn is not None:
+            tap_node(wait_btn)
+            time.sleep(2)
+        else:
+            return
+
+
 def main():
     scan_media()
     adb("shell", "am", "start", "-n", f"{PKG}/live.mehiz.mpvkt.MainActivity")
     time.sleep(8)
+    dismiss_anr("startup-anr")
 
     # Home without permission: prompt, search bar, top-bar file icons, stream FAB.
     check_text("home-no-permission", "Allow access")
@@ -247,7 +270,7 @@ def main():
         return tapped
 
     if tap_text("home-no-permission", "Allow access", wait=3):
-        if tap_permission(("Don't allow", "Don’t allow"), "permission-deny"):
+        if tap_permission(("Don't allow", "Don’t allow", "DENY", "Deny"), "permission-deny"):
             record(
                 "permission deny keeps prompt",
                 find(dump("home-denied"), text="Allow access") is not None,
@@ -309,8 +332,18 @@ def main():
             record("delete shows one confirmation dialog",
                    app_dialog or system_dialog,
                    f"app={app_dialog} system={system_dialog}")
-            if not (tap_text("home-delete-confirm", "Cancel", wait=2)
-                    or tap_text("home-delete-confirm", "DENY", wait=2)):
+            cancel_node = (
+                find(tree, text="Cancel")
+                if find(tree, text="Cancel") is not None
+                else find(tree, text="DENY")
+            )
+            if cancel_node is None:
+                cancel_node = find(tree, text="Deny")
+            if cancel_node is not None:
+                tap_node(cancel_node)
+                time.sleep(2)
+            else:
+                record("tap delete cancel/deny", False, "neither Cancel nor DENY found")
                 back(2)
             ls = adb("shell", "ls", "/sdcard/Movies/sample-video.mp4")
             record(
@@ -412,13 +445,15 @@ def main():
         tap_text("home-url-dialog", "Cancel", wait=2)
 
     # yt-dlp resolve is cancellable / times out instead of hanging:
-    # open a non-direct page link, then Cancel during resolving.
+    # open a non-direct page link in yt-dlp mode, then Cancel during resolving.
     if tap_desc("home-media", "Open url", wait=2):
         if tap_text("home-url-dialog", "URL", wait=1):
             # Unroutable address: resolve stays in flight long enough
             # to cancel (example.com errors out too fast on CI).
             adb("shell", "input", "text", "https://10.255.255.1/watch")
             time.sleep(1)
+            # Only known video sites auto-select yt-dlp; switch explicitly.
+            tap_text("home-url-mode", "yt-dlp", wait=1)
             tree = dump("home-url-resolve")
             buttons = [
                 n for n in nodes(tree)
@@ -428,17 +463,19 @@ def main():
                 tap_node(buttons[-1])
                 resolving = False
                 cancelled = False
-                for _ in range(10):
+                for attempt in range(10):
                     time.sleep(1)
                     tree = dump("home-url-resolving")
                     if find(tree, text="Resolving", contains=True) is not None:
                         resolving = True
-                    node = find(tree, text="Cancel")
-                    if node is not None:
-                        tap_node(node)
-                        cancelled = True
-                        break
-                    if not resolving:
+                        node = find(tree, text="Cancel")
+                        if node is not None:
+                            tap_node(node)
+                            cancelled = True
+                            break
+                    elif attempt >= 3:
+                        # Give yt-dlp a few seconds to enter Resolving state
+                        # before giving up.
                         break
                 time.sleep(3)
                 tree = dump("home-url-after-cancel")
@@ -484,6 +521,7 @@ def main():
                     f"{PKG}/live.mehiz.mpvkt.MainActivity",
                 )
                 time.sleep(5)
+                dismiss_anr("post-direct-anr")
                 wait_text("home-after-direct", "Search videos")
             else:
                 record("direct link opens player", False, "confirm button not found")
@@ -510,7 +548,7 @@ def main():
         back(3)
 
     # Settings (top-right gear) and subtitles preferences with the Wyzie key form.
-    tree = dump("home-media")
+    tree = dump("home-before-settings")
     clickables = small_top_clickables(tree)
     if clickables:
         # Rightmost small top-bar button is the settings gear; full-width
@@ -555,7 +593,7 @@ def main():
         record("settings opens", False, "gear not found")
 
     # Tap the video -> player.
-    if not tap_text("home-media", "sample-video.mp4", wait=6):
+    if not tap_text("home-before-player", "sample-video.mp4", wait=6):
         record("tap media opens player", False)
     else:
         activities = adb("shell", "dumpsys", "activity", "activities").stdout

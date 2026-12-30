@@ -353,6 +353,20 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     return true
   }
 
+  // Android 10 with requestLegacyExternalStorage=true deletes primary-storage
+  // files directly via File.delete() once WRITE_EXTERNAL_STORAGE is granted
+  // (auto-granted alongside READ_EXTERNAL_STORAGE in the same permission group).
+  // Use this to show the app's confirmation dialog first so deletion is never silent.
+  @Suppress("DEPRECATION")
+  fun hasLegacyQWrite(item: MediaLibraryItem): Boolean =
+    Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+      Environment.isExternalStorageLegacy() &&
+      item.pathIsReal &&
+      item.filePath?.let { path ->
+        val primaryRoot = Environment.getExternalStorageDirectory().absolutePath
+        path.startsWith("$primaryRoot/") || path == primaryRoot
+      } == true
+
   /**
    * Deletes the real file and MediaStore row safely across Android 7-16.
    * On API <= 29, if the real file still exists and File.delete() fails,
@@ -617,7 +631,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
             false
           }
           if (deleted && !file.exists()) {
-            diag = deleteFileAndRow(item, "legacy-q-cleanup")
+            diag = "legacyFileDeleted=true " + deleteFileAndRow(item, "legacy-q-cleanup")
             return@withContext isGone(item)
           }
         }
@@ -995,15 +1009,10 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
           }
           MenuOption("Delete") {
             menuItem = null
-            val writableOwn = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
-              item.pathIsReal && item.filePath?.let { File(it).canWrite() } == true &&
-              ContextCompat.checkSelfPermission(
-                context, Manifest.permission.WRITE_EXTERNAL_STORAGE,
-              ) == PackageManager.PERMISSION_GRANTED
-            if (needsSystemConsent(item) && !writableOwn) {
-              doDelete(item)
-            } else {
+            if (!needsSystemConsent(item) || hasLegacyQWrite(item)) {
               deleteItem = item
+            } else {
+              doDelete(item)
             }
           }
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
