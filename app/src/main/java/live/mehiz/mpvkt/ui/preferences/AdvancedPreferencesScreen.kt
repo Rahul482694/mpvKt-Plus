@@ -96,8 +96,8 @@ object AdvancedPreferencesScreen : Screen {
         Column(
           Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           TwoTargetIconButtonPreference(
             title = { Text(stringResource(R.string.pref_advanced_mpv_conf_storage_location)) },

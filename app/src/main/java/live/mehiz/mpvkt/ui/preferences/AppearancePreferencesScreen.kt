@@ -55,8 +55,8 @@ object AppearancePreferencesScreen : Screen {
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           PreferenceCategory(
             title = { Text(text = stringResource(id = R.string.pref_appearance_category_theme)) },

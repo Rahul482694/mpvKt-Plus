@@ -56,8 +56,8 @@ object PlayerPreferencesScreen : Screen {
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           val orientation by preferences.orientation.collectAsState()
           ListPreference(

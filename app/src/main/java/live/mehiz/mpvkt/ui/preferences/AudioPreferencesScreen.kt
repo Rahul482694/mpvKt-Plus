@@ -59,8 +59,8 @@ object AudioPreferencesScreen : Screen {
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           val preferredLanguages by preferences.preferredLanguages.collectAsState()
           TextFieldPreference(

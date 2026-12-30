@@ -51,8 +51,8 @@ object DecoderPreferencesScreen : Screen {
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           val tryHWDecoding by preferences.tryHWDecoding.collectAsState()
           SwitchPreference(

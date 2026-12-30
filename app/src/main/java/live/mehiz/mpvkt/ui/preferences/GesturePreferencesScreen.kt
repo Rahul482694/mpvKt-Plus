@@ -60,8 +60,8 @@ object GesturePreferencesScreen : Screen {
         Column(
           modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(padding),
+            .padding(padding)
+            .verticalScroll(rememberScrollState()),
         ) {
           PreferenceCategory(
             title = { Text(text = stringResource(R.string.pref_gesture_double_tap_title)) },

@@ -112,9 +112,11 @@ def tap_text_scroll(name, text, wait=2, swipes=4):
         tree = dump(name)
         node = find(tree, text=text)
         if node is not None:
-            tap_node(node)
-            time.sleep(wait)
-            return True
+            b = bounds(node)
+            if len(b) == 4 and b[2] > b[0] and b[3] > b[1]:
+                tap_node(node)
+                time.sleep(wait)
+                return True
         width, height = screen_size()
         adb("shell", "input", "swipe", str(width // 2), str(height * 3 // 4),
             str(width // 2), str(height // 4), "400")
@@ -180,8 +182,15 @@ def screen_size():
     return (int(match.group(1)), int(match.group(2))) if match else (1080, 2400)
 
 
-def scan_media():
-    # Files pushed with adb are not always indexed by MediaStore promptly.
+def scan_media(file_path=None):
+    # Files pushed/copied with adb are not always indexed by MediaStore
+    # promptly, especially on API 29 where scan_volume can miss new copies.
+    if file_path:
+        adb(
+            "shell", "am", "broadcast",
+            "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+            "-d", f"file://{file_path}",
+        )
     adb(
         "shell", "content", "call", "--uri", "content://media",
         "--method", "scan_volume", "--arg", "external_primary",
@@ -359,7 +368,7 @@ def main():
     # the long-press menu, assert it is gone from MediaStore/storage.
     adb("shell", "cp", "/sdcard/Movies/sample-video.mp4",
         "/sdcard/Movies/sample-delete.mp4")
-    scan_media()
+    scan_media("/sdcard/Movies/sample-delete.mp4")
     # Home list loads on start/resume, so relaunch to pick up the copy.
     adb("shell", "am", "force-stop", PKG)
     time.sleep(2)
