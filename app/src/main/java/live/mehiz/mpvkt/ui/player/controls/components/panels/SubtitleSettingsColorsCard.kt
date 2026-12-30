@@ -177,7 +177,7 @@ fun SubtitlesColorPicker(color: Int, onColorChange: (Int) -> Unit, modifier: Mod
       color.alpha.toString(),
       onChange = { onColorChange(color.copyAsArgb(alpha = it)) },
       max = 255,
-      tint = Color.White,
+      tint = MaterialTheme.colorScheme.onSurface,
     )
   }
 }

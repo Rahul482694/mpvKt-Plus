@@ -108,23 +108,27 @@ object SubtitlesPreferencesScreen : Screen {
             iconButtonEnabled = fontsFolder.isNotBlank(),
           )
           val wyzieKey by preferences.wyzieKey.collectAsState()
-          Text(
-            stringResource(R.string.pref_subtitles_wyzie_category),
-            style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(top = MaterialTheme.spacing.medium),
-          )
-          Text(
-            stringResource(R.string.pref_subtitles_wyzie_summary),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          WyzieKeyForm(
-            key = wyzieKey,
-            onSave = {
-              preferences.wyzieKey.set(it.trim())
-              Toast.makeText(context, R.string.wyzie_key_saved, Toast.LENGTH_SHORT).show()
-            },
-          )
+          androidx.compose.foundation.layout.Column(
+            modifier = Modifier.padding(horizontal = MaterialTheme.spacing.medium),
+          ) {
+            Text(
+              stringResource(R.string.pref_subtitles_wyzie_category),
+              style = MaterialTheme.typography.titleSmall,
+              modifier = Modifier.padding(top = MaterialTheme.spacing.medium),
+            )
+            Text(
+              stringResource(R.string.pref_subtitles_wyzie_summary),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            WyzieKeyForm(
+              key = wyzieKey,
+              onSave = {
+                preferences.wyzieKey.set(it.trim())
+                Toast.makeText(context, R.string.wyzie_key_saved, Toast.LENGTH_SHORT).show()
+              },
+            )
+          }
           val autoloadExternal by preferences.autoLoadExternal.collectAsState()
           SwitchPreference(
             value = autoloadExternal,

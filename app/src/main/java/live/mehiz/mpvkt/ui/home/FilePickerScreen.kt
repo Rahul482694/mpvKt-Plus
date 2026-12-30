@@ -86,25 +86,36 @@ data class FilePickerScreen(val uri: String) : Screen {
         )
       },
     ) { paddingValues ->
+      val rootDir = remember(uri) { fileManager.fromUri(uri.toUri()) }
+      if (rootDir == null) {
+        Text(
+          text = "Folder unavailable or permission expired",
+          modifier = Modifier.padding(paddingValues).padding(MaterialTheme.spacing.medium),
+        )
+        return@Scaffold
+      }
       FilePicker(
-        directory = fileManager.fromUri(uri.toUri())!!,
+        directory = rootDir,
         onNavigate = { newFile ->
           if (fileManager.isFile(newFile)) {
             if (subtitlesPreferences.autoLoadExternal.get()) {
               val videoNameWithoutExt = fileManager.getName(newFile).substringBeforeLast(".")
-              val parentDir = fileManager.fromUri(uri.toUri())!!
+              val parentDir = fileManager.fromUri(uri.toUri())
               val subtitleExtensions = setOf("srt", "ass", "ssa", "vtt", "sub")
-              val subtitlePaths = fileManager.listFiles(parentDir).filter { potentialSubFile ->
-                if (fileManager.isDirectory(potentialSubFile)) {
-                  false
-                } else {
-                  val subFileName = fileManager.getName(potentialSubFile)
-                  val subFileNameWithoutExt = subFileName.substringBeforeLast('.')
-                  val subFileExt = subFileName.substringAfterLast('.').lowercase()
-                  // Matching rule: File names have the same prefix and the extension is a subtitle format
-                  isSubtitleFor(videoNameWithoutExt, subFileNameWithoutExt) && subFileExt in subtitleExtensions
-                }
-              }.map { it.getFullPath() }
+              val subtitlePaths = if (parentDir != null) {
+                fileManager.listFiles(parentDir).filter { potentialSubFile ->
+                  if (fileManager.isDirectory(potentialSubFile)) {
+                    false
+                  } else {
+                    val subFileName = fileManager.getName(potentialSubFile)
+                    val subFileNameWithoutExt = subFileName.substringBeforeLast('.')
+                    val subFileExt = subFileName.substringAfterLast('.', "").lowercase()
+                    isSubtitleFor(videoNameWithoutExt, subFileNameWithoutExt) && subFileExt in subtitleExtensions
+                  }
+                }.map { it.getFullPath() }
+              } else {
+                emptyList()
+              }
 
               playFileWithSubtitles(newFile.getFullPath(), subtitlePaths, context)
             } else {
@@ -125,12 +136,38 @@ data class FilePickerScreen(val uri: String) : Screen {
   fun FilePicker(directory: AbstractFile, onNavigate: (AbstractFile) -> Unit, modifier: Modifier = Modifier) {
     val navigator = LocalBackStack.current
     val fileManager = App.graph.fileManager
-    val fileList = fileManager.listFiles(directory).filterNot {
-      (
-        !Utils.MEDIA_EXTENSIONS.contains(fileManager.getName(it).substringAfterLast('.').lowercase()) &&
-          fileManager.isFile(it)
-        ) || fileManager.getName(it).startsWith('.')
-    }.sortedWith(FilesComparator(fileManager))
+    data class Entry(
+      val file: AbstractFile,
+      val name: String,
+      val key: String,
+      val isDirectory: Boolean,
+      val lastModified: Long?,
+      val length: Long?,
+      val childCount: Int?,
+    )
+    var entries by remember(directory) { mutableStateOf<List<Entry>>(emptyList()) }
+    LaunchedEffect(directory) {
+      entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val comparator = FilesComparator(fileManager)
+        fileManager.listFiles(directory).filterNot {
+          val name = fileManager.getName(it)
+          val ext = name.substringAfterLast('.', "").lowercase()
+          (fileManager.isFile(it) && (ext.isEmpty() || !Utils.MEDIA_EXTENSIONS.contains(ext))) ||
+            name.startsWith('.')
+        }.sortedWith(comparator).map { file ->
+          val isDir = fileManager.isDirectory(file)
+          Entry(
+            file = file,
+            name = fileManager.getName(file),
+            key = file.getFullPath(),
+            isDirectory = isDir,
+            lastModified = fileManager.lastModified(file),
+            length = if (!isDir) fileManager.getLength(file) else null,
+            childCount = if (isDir) runCatching { fileManager.listFiles(file).size }.getOrNull() else null,
+          )
+        }
+      }
+    }
 
     LazyColumn(modifier) {
       item {
@@ -143,12 +180,12 @@ data class FilePickerScreen(val uri: String) : Screen {
           modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow),
         )
       }
-      itemsIndexed(fileList, key = { _, file -> fileManager.getName(file) }) { index, file ->
+      itemsIndexed(entries, key = { index, entry -> "${entry.key}#$index" }) { index, entry ->
         FileListing(
-          name = fileManager.getName(file),
-          isDirectory = fileManager.isDirectory(file),
-          lastModified = fileManager.lastModified(file),
-          length = if (fileManager.isFile(file)) fileManager.getLength(file) else null,
+          name = entry.name,
+          isDirectory = entry.isDirectory,
+          lastModified = entry.lastModified,
+          length = entry.length,
           modifier = Modifier.background(
             if (index % 2 == 1) {
               MaterialTheme.colorScheme.surfaceContainerLow
@@ -156,8 +193,8 @@ data class FilePickerScreen(val uri: String) : Screen {
               MaterialTheme.colorScheme.surfaceContainerHigh
             },
           ),
-          items = if (fileManager.isDirectory(file)) fileManager.listFiles(file).size else null,
-          onClick = { onNavigate(file) },
+          items = entry.childCount,
+          onClick = { onNavigate(entry.file) },
         )
       }
     }
@@ -175,15 +212,12 @@ data class FilePickerScreen(val uri: String) : Screen {
   ) {
     var size: String? by remember { mutableStateOf(null) }
     var time: String? by remember { mutableStateOf(null) }
-    LaunchedEffect(Unit) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        lastModified?.let {
-          time = Instant.ofEpochMilli(lastModified).atZone(ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("dd/MM/yyyy - HH:mm:ss"))
-        }
+    LaunchedEffect(lastModified, length, isDirectory) {
+      time = lastModified?.let {
+        Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault())
+          .format(DateTimeFormatter.ofPattern("dd/MM/yyyy - HH:mm:ss"))
       }
-      if (isDirectory) return@LaunchedEffect
-      length?.let { size = it.asHumanReadableByteCountBin() }
+      size = if (isDirectory) null else length?.asHumanReadableByteCountBin()
     }
     Row(
       modifier = modifier
@@ -198,21 +232,26 @@ data class FilePickerScreen(val uri: String) : Screen {
         imageVector = fileIcon(isDirectory = isDirectory, fileExtension = name.substringAfterLast('.').lowercase()),
         contentDescription = null,
       )
-      Column {
+      Column(modifier = Modifier.weight(1f)) {
         Text(
           text = name,
           color = MaterialTheme.colorScheme.onSurface,
           style = MaterialTheme.typography.bodyLarge,
+          maxLines = 2,
+          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
         )
         if (isDirectory && lastModified == null) return@Column
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
         ) {
           Text(
             text = time ?: "",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
           )
           if (size != null || items != null) {
             Text(
@@ -227,6 +266,7 @@ data class FilePickerScreen(val uri: String) : Screen {
               },
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               style = MaterialTheme.typography.bodyMedium,
+              maxLines = 1,
             )
           }
         }

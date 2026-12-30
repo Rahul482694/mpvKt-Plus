@@ -155,12 +155,16 @@ object AboutScreen : Screen {
           Preference(
             title = { Text(text = stringResource(id = R.string.pref_about_privacy_policy)) },
             onClick = {
-              context.startActivity(
-                Intent(
-                  Intent.ACTION_VIEW,
-                  context.getString(R.string.privacy_policy_url).toUri(),
-                ),
-              )
+              runCatching {
+                context.startActivity(
+                  Intent(
+                    Intent.ACTION_VIEW,
+                    context.getString(R.string.privacy_policy_url).toUri(),
+                  ),
+                )
+              }.onFailure {
+                Toast.makeText(context, "No browser app found", Toast.LENGTH_SHORT).show()
+              }
             },
           )
         }
@@ -170,12 +174,16 @@ object AboutScreen : Screen {
         ) {
           IconButton(
             onClick = {
-              context.startActivity(
-                Intent(Intent.ACTION_VIEW, context.getString(R.string.github_repo_url).toUri()),
-              )
+              runCatching {
+                context.startActivity(
+                  Intent(Intent.ACTION_VIEW, context.getString(R.string.github_repo_url).toUri()),
+                )
+              }.onFailure {
+                Toast.makeText(context, "No browser app found", Toast.LENGTH_SHORT).show()
+              }
             },
           ) {
-            Icon(imageVector = SimpleIcons.Github, contentDescription = null)
+            Icon(imageVector = SimpleIcons.Github, contentDescription = "GitHub")
           }
         }
       }

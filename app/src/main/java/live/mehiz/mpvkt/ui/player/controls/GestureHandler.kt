@@ -184,20 +184,21 @@ fun GestureHandler(
             change.position.x,
             0.15f,
           ).let {
+            val safeDuration = duration.coerceAtLeast(0)
+            val clampedTarget = it.coerceIn(0, safeDuration)
             viewModel.gestureSeekAmount.update { _ ->
               Pair(
                 startingPosition,
-                (it - startingPosition)
-                  .coerceIn(0 - startingPosition, (duration - startingPosition)),
+                clampedTarget - startingPosition,
               )
             }
-            viewModel.seekTo(it, preciseSeeking)
+            viewModel.seekTo(clampedTarget, preciseSeeking)
           }
 
           if (showSeekbarWhenSeeking) viewModel.showSeekBar()
         }
       }
-      .pointerInput(areControlsLocked) {
+      .pointerInput(areControlsLocked, brightnessGesture, volumeGesture) {
         if ((!brightnessGesture && !volumeGesture) || areControlsLocked) return@pointerInput
         var startingY = 0f
         var mpvVolumeStartingY = 0f
@@ -317,13 +318,15 @@ fun DoubleTapToSeekOvals(
           }
           if (showSeekIcon || showSeekTime) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-              DoubleTapSeekTriangles(isForward = amount > 0)
-              Text(
-                text = text ?: pluralStringResource(R.plurals.seconds, amount, amount),
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center,
-                color = Color.White,
-              )
+              if (showSeekIcon) DoubleTapSeekTriangles(isForward = amount > 0)
+              if (showSeekTime) {
+                Text(
+                  text = text ?: pluralStringResource(R.plurals.seconds, amount, amount),
+                  fontSize = 12.sp,
+                  textAlign = TextAlign.Center,
+                  color = Color.White,
+                )
+              }
             }
           }
         }

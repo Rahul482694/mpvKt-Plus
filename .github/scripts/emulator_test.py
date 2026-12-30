@@ -301,13 +301,16 @@ def main():
             tree = dump("home-delete-confirm")
             app_dialog = find(tree, text="Permanently delete?") is not None
             system_dialog = (
-                find(tree, text="Delete", contains=True) is not None
-                and find(tree, text="Cancel") is not None
+                (find(tree, text="Delete", contains=True) is not None
+                 and find(tree, text="Cancel") is not None)
+                or (find(tree, text="DENY") is not None
+                    and find(tree, text="ALLOW") is not None)
             )
             record("delete shows one confirmation dialog",
                    app_dialog or system_dialog,
                    f"app={app_dialog} system={system_dialog}")
-            if not tap_text("home-delete-confirm", "Cancel", wait=2):
+            if not (tap_text("home-delete-confirm", "Cancel", wait=2)
+                    or tap_text("home-delete-confirm", "DENY", wait=2)):
                 back(2)
             ls = adb("shell", "ls", "/sdcard/Movies/sample-video.mp4")
             record(
@@ -345,7 +348,7 @@ def main():
                 for attempt in range(4):
                     tree = dump(f"home-delete-confirm2-{attempt + 1}")
                     node = None
-                    for label in ("Delete", "Allow", "OK"):
+                    for label in ("Delete", "Allow", "ALLOW", "OK"):
                         node = find(tree, text=label)
                         if node is not None:
                             break

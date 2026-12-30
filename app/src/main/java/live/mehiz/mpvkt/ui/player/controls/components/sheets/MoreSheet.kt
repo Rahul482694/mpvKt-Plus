@@ -96,8 +96,12 @@ fun MoreSheet(
         Text(
           text = stringResource(id = R.string.player_sheets_more_title),
           style = MaterialTheme.typography.headlineMedium,
+          maxLines = 1,
+          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false),
         )
         Row(
+          modifier = Modifier.horizontalScroll(rememberScrollState()),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           IconToggleButton(
@@ -106,7 +110,7 @@ fun MoreSheet(
           ) {
             Icon(
               if (backgroundPlayback) Icons.Default.Headset else Icons.Default.HeadsetOff,
-              null,
+              contentDescription = stringResource(R.string.pref_enable_background_playback),
             )
           }
           var isSleepTimerDialogShown by remember { mutableStateOf(false) }
@@ -126,6 +130,8 @@ fun MoreSheet(
                     DateUtils.formatElapsedTime(remainingTime.toLong()),
                   )
                 },
+                maxLines = 1,
+                softWrap = false,
               )
               if (isSleepTimerDialogShown) {
                 TimePickerDialog(
@@ -142,7 +148,11 @@ fun MoreSheet(
               horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.extraSmall),
             ) {
               Icon(imageVector = Icons.Default.Tune, contentDescription = null)
-              Text(text = stringResource(id = R.string.player_sheets_filters_title))
+              Text(
+                text = stringResource(id = R.string.player_sheets_filters_title),
+                maxLines = 1,
+                softWrap = false,
+              )
             }
           }
         }

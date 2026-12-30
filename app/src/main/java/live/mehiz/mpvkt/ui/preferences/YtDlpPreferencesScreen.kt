@@ -90,7 +90,19 @@ object YtDlpPreferencesScreen : Screen {
       scope.launch {
         result = withContext(Dispatchers.IO) {
           runCatching {
-            val text = context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+            val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+              val limit = 512 * 1024
+              val buffer = ByteArray(limit + 1)
+              var total = 0
+              while (total < buffer.size) {
+                val read = input.read(buffer, total, buffer.size - total)
+                if (read < 0) break
+                total += read
+              }
+              if (total > limit) error("File is too large for a cookies.txt file")
+              buffer.copyOf(total)
+            } ?: error("Could not read selected file")
+            val text = bytes.toString(Charsets.UTF_8)
             require(text.lines().any { it.split('\t').size == 7 }) { "Not a cookies.txt (Netscape format) file" }
             cookiesFile(context).writeText(text)
             clearStreamCache(context)
@@ -101,8 +113,10 @@ object YtDlpPreferencesScreen : Screen {
       }
     }
 
+    var versionLoaded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
       version = withContext(Dispatchers.IO) { ytDlpVersion(context) }
+      versionLoaded = true
     }
 
     Scaffold(
@@ -111,7 +125,7 @@ object YtDlpPreferencesScreen : Screen {
           title = { Text("yt-dlp") },
           navigationIcon = {
             IconButton(onClick = backstack::removeLastOrNull) {
-              Icon(Icons.AutoMirrored.Outlined.ArrowBack, null)
+              Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
             }
           },
         )
@@ -126,7 +140,7 @@ object YtDlpPreferencesScreen : Screen {
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         Text(
-          "Current version: ${version ?: "checking…"}",
+          "Current version: ${version ?: if (versionLoaded) "unknown" else "checking…"}",
           style = MaterialTheme.typography.bodyLarge,
         )
         Text("Video quality", style = MaterialTheme.typography.titleSmall)
@@ -257,13 +271,16 @@ object YtDlpPreferencesScreen : Screen {
             updating = true
             result = null
             scope.launch {
-              result = try {
-                withContext(Dispatchers.IO) { ytDlpUpdateNow(context) }
+              try {
+                result = withContext(Dispatchers.IO) { ytDlpUpdateNow(context) }
+                version = withContext(Dispatchers.IO) { ytDlpVersion(context) }
+              } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
               } catch (t: Throwable) {
-                "Update failed: ${t.message ?: t.javaClass.simpleName}"
+                result = "Update failed: ${t.message ?: t.javaClass.simpleName}"
+              } finally {
+                updating = false
               }
-              version = withContext(Dispatchers.IO) { ytDlpVersion(context) }
-              updating = false
             }
           },
           enabled = !updating,
@@ -271,9 +288,11 @@ object YtDlpPreferencesScreen : Screen {
           if (updating) {
             CircularProgressIndicator(
               modifier = Modifier.size(18.dp),
+              color = androidx.compose.material3.LocalContentColor.current,
               strokeWidth = 2.dp,
             )
-            Text("  Updating yt-dlp…")
+            androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
+            Text("Updating yt-dlp…")
           } else {
             Text("Update yt-dlp now")
           }

@@ -9,8 +9,11 @@ import com.github.k1rakishou.fsaf.file.AbstractFile
  */
 class FilesComparator(private val fileManager: FileManager) : Comparator<AbstractFile> {
   override fun compare(o1: AbstractFile?, o2: AbstractFile?): Int {
-    val iso1ADirectory = fileManager.isDirectory(o1!!)
-    val iso2ADirectory = fileManager.isDirectory(o2!!)
+    if (o1 == null && o2 == null) return 0
+    if (o1 == null) return 1
+    if (o2 == null) return -1
+    val iso1ADirectory = fileManager.isDirectory(o1)
+    val iso2ADirectory = fileManager.isDirectory(o2)
     if (iso1ADirectory != iso2ADirectory) return if (iso2ADirectory) 1 else -1
     return fileManager.getName(o1).compareTo(fileManager.getName(o2), ignoreCase = true)
   }

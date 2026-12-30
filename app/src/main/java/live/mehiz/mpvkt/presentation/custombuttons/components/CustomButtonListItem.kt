@@ -89,13 +89,17 @@ fun CustomButtonListItem(
       }
       Spacer(modifier = Modifier.weight(1f))
 
-      val starColor = Color(0xFFFDD835)
+      val starColor = if (isPrimary) {
+        androidx.compose.material3.MaterialTheme.colorScheme.primary
+      } else {
+        androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+      }
       val starImage = if (isPrimary) Icons.Outlined.Star else Icons.Outlined.StarOutline
       IconButton(onClick = onTogglePrimary) {
         Icon(
           imageVector = starImage,
           tint = starColor,
-          contentDescription = null,
+          contentDescription = "Set as primary",
         )
       }
       IconButton(onClick = onRename) {

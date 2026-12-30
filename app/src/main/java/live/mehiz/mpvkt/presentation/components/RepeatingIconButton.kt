@@ -33,13 +33,14 @@ fun RepeatingIconButton(
   IconButton(
     modifier = modifier.pointerInteropFilter {
       pressed = when (it.action) {
-        MotionEvent.ACTION_DOWN -> true
-        else -> false
+        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> true
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> false
+        else -> pressed
       }
 
       true
     },
-    onClick = {},
+    onClick = { currentClickListener() },
     enabled = enabled,
     interactionSource = interactionSource,
     content = content,

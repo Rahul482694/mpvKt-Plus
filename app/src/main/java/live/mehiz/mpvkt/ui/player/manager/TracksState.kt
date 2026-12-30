@@ -73,7 +73,7 @@ class TracksState(private val mpv: MPV, private val context: Context, json: Json
 
   /** Long press: show this subtitle together with the first one. */
   fun selectSecondarySubtitle(id: Int) {
-    if (id == trackId("secondary-sid")) {
+    if (id < 0 || id == trackId("secondary-sid")) {
       mpv.prop("secondary-sid", false)
       return
     }
@@ -87,7 +87,7 @@ class TracksState(private val mpv: MPV, private val context: Context, json: Json
 
   fun addSubtitle(uri: Uri) {
     val url = uri.toString()
-    val path = if (url.startsWith("content://")) uri.openContentFd(context) ?: url else url
+    val path = if (url.startsWith("content://")) uri.openContentFd(context) ?: return else url
     mpv.command("sub-add", path, "cached")
   }
 

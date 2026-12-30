@@ -99,13 +99,17 @@ class PlaybackState(
 
   fun startSleepTimer(seconds: Int) {
     timerJob?.cancel()
+    if (seconds < 1) {
+      _sleepTimerRemaining.value = 0
+      return
+    }
     _sleepTimerRemaining.value = seconds
-    if (seconds < 1) return
     timerJob = scope.launch {
-      for (time in seconds downTo 0) {
+      for (time in seconds downTo 1) {
         _sleepTimerRemaining.value = time
         delay(1000.milliseconds)
       }
+      _sleepTimerRemaining.value = 0
       setPaused(true)
       Toast.makeText(context, context.getString(R.string.toast_sleep_timer_ended), Toast.LENGTH_SHORT).show()
     }

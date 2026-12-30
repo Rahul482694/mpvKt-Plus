@@ -161,7 +161,8 @@ fun DelayCard(
   modifier: Modifier = Modifier,
   extraSettings: @Composable ColumnScope.() -> Unit = {},
 ) {
-  var delay by remember { mutableIntStateOf(delayMs) }
+  var delay by remember(delayMs) { mutableIntStateOf(delayMs) }
+  var isDirectionPositive by remember { mutableStateOf<Boolean?>(null) }
   val currentOnDelayChange by rememberUpdatedState(onDelayChange)
   Card(
     modifier = modifier
@@ -181,8 +182,11 @@ fun DelayCard(
       title()
       OutlinedNumericChooser(
         label = { Text(stringResource(R.string.player_sheets_sub_delay_card_delay)) },
-        value = delayMs,
-        onChange = onDelayChange,
+        value = if (isDirectionPositive != null) delay else delayMs,
+        onChange = {
+          delay = it
+          onDelayChange(it)
+        },
         step = 50,
         min = Int.MIN_VALUE,
         max = Int.MAX_VALUE,
@@ -192,23 +196,26 @@ fun DelayCard(
         modifier = Modifier.animateContentSize(),
       ) { extraSettings() }
       // true (heard -> spotted), false (spotted -> heard)
-      var isDirectionPositive by remember { mutableStateOf<Boolean?>(null) }
       Row(
         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
       ) {
         var timerStart by remember { mutableStateOf<Long?>(null) }
-        var finalDelay by remember { mutableIntStateOf(delayMs) }
+        var hasStarted by remember { mutableStateOf(false) }
         LaunchedEffect(isDirectionPositive) {
-          if (isDirectionPositive == null) {
-            currentOnDelayChange(finalDelay)
+          val direction = isDirectionPositive
+          if (direction == null) {
+            if (hasStarted) {
+              hasStarted = false
+              currentOnDelayChange(delay)
+            }
             return@LaunchedEffect
           }
-          finalDelay = delay
+          hasStarted = true
           timerStart = System.currentTimeMillis()
-          val startingDelay: Int = finalDelay
+          val startingDelay = delay
           while (isDirectionPositive != null && timerStart != null) {
             val elapsed = System.currentTimeMillis() - timerStart!!
-            delay = startingDelay + (if (isDirectionPositive!!) elapsed else -elapsed).toInt()
+            delay = startingDelay + (if (direction) elapsed else -elapsed).toInt()
             // Arbitrary delay of 20ms
             delay(20)
           }
@@ -284,13 +291,23 @@ fun SubtitleDelayTitle(
     Text(
       stringResource(R.string.player_sheets_sub_delay_card_title),
       style = MaterialTheme.typography.headlineMedium,
+      maxLines = 1,
+      overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
     )
     var showDropDownMenu by remember { mutableStateOf(false) }
-    Row(modifier = Modifier.clickable { showDropDownMenu = true }) {
+    Row(
+      modifier = Modifier
+        .weight(1f, fill = false)
+        .clickable { showDropDownMenu = true },
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
       Text(
         stringResource(affectedSubtitle.title),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         style = MaterialTheme.typography.bodyMedium,
+        maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f, fill = false),
       )
       Icon(Icons.Default.ArrowDropDown, null)
       DropdownMenu(
@@ -312,7 +329,7 @@ fun SubtitleDelayTitle(
     IconButton(onClose) {
       Icon(
         Icons.Default.Close,
-        null,
+        contentDescription = stringResource(R.string.generic_cancel),
         modifier = Modifier.size(32.dp),
       )
     }

@@ -84,7 +84,7 @@ fun SubtitleSettingsTypographyCard(
   val preferences = App.graph.subtitlesPreferences
   val fileManager = App.graph.fileManager
   var isExpanded by remember { mutableStateOf(true) }
-  val fonts by remember { mutableStateOf(mutableListOf(preferences.font.defaultValue())) }
+  var fonts by remember { mutableStateOf(listOf(preferences.font.defaultValue())) }
   var fontsLoadingIndicator: (@Composable () -> Unit)? by remember {
     val indicator: (@Composable () -> Unit) = {
       CircularProgressIndicator(Modifier.size(32.dp))
@@ -96,18 +96,20 @@ fun SubtitleSettingsTypographyCard(
       fontsLoadingIndicator = null
       return@LaunchedEffect
     }
-    withContext(Dispatchers.IO) {
-      fonts.addAll(
-        fileManager.listFiles(
-          fileManager.fromUri(preferences.fontsFolder.get().toUri()) ?: return@withContext,
-        ).filter {
-          fileManager.isFile(it) && fileManager.getName(it).lowercase().matches(".*\\.[ot]tf$".toRegex())
-        }.mapNotNull {
-          runCatching { TTFFile.open(fileManager.getInputStream(it)!!).families.values.first() }.getOrNull()
-        }.distinct(),
-      )
-      fontsLoadingIndicator = null
+    val loaded = withContext(Dispatchers.IO) {
+      val dir = fileManager.fromUri(preferences.fontsFolder.get().toUri()) ?: return@withContext emptyList()
+      fileManager.listFiles(dir).filter {
+        fileManager.isFile(it) && fileManager.getName(it).lowercase().matches(".*\\.[ot]tf$".toRegex())
+      }.mapNotNull { file ->
+        runCatching {
+          fileManager.getInputStream(file)?.use { stream ->
+            TTFFile.open(stream).families.values.firstOrNull()
+          }
+        }.getOrNull()
+      }.distinct()
     }
+    fonts = (fonts + loaded).distinct()
+    fontsLoadingIndicator = null
   }
 
   ExpandableCard(
@@ -155,24 +157,13 @@ fun SubtitleSettingsTypographyCard(
         SubtitleJustification.entries.minus(SubtitleJustification.Auto).forEach { justification ->
           IconToggleButton(
             checked = justify == justification,
-            onCheckedChange = {
-              onJustificationChange(justification)
-              /*
-              MPVLib.setPropertyBoolean("sub-ass-justify", it)
-              if (it) {
-                preferences.justification.set(justification)
-                MPVLib.setPropertyString("sub-justify", justification.value)
-              } else {
-                preferences.justification.set(SubtitleJustification.Auto)
-                MPVLib.setPropertyString("sub-justify", SubtitleJustification.Auto.value)
-              }
-               */
+            onCheckedChange = { checked ->
+              onJustificationChange(if (checked) justification else SubtitleJustification.Auto)
             },
           ) {
             Icon(justification.icon, null)
           }
         }
-        Spacer(Modifier.weight(1f))
         TextButton(
           onClick = onReset,
         ) {

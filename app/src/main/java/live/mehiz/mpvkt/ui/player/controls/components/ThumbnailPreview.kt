@@ -68,7 +68,7 @@ fun ThumbnailPreview(
         }
       },
       modifier = Modifier
-        .offset(x = (center - PreviewWidth / 2).coerceIn(0.dp, maxWidth - PreviewWidth))
+        .offset(x = (center - PreviewWidth / 2).coerceIn(0.dp, (maxWidth - PreviewWidth).coerceAtLeast(0.dp)))
         .width(PreviewWidth)
         .aspectRatio(aspect ?: (16f / 9f))
         .alpha(alpha)

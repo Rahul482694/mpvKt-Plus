@@ -85,7 +85,7 @@ fun CurrentChapter(chapter: Segment, modifier: Modifier = Modifier, onClick: () 
           overflow = TextOverflow.Clip,
         )
         Text(
-          text = chapter.name,
+          text = currentChapter.name,
           textAlign = TextAlign.Center,
           style = MaterialTheme.typography.bodyMedium,
           maxLines = 1,

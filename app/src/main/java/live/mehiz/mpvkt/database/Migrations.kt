@@ -15,13 +15,13 @@ private object MIGRATION1to2 : Migration(1, 2) {
     listOf("subDelay", "secondarySubDelay", "audioDelay").forEach {
       db.execSQL("ALTER TABLE PlaybackStateEntity ADD COLUMN $it INTEGER NOT NULL DEFAULT 0")
     }
-    db.execSQL("ALTER TABLE PlaybackStateEntity ADD COLUMN subSpeed REAL NOT NULL DEFAULT 0")
+    db.execSQL("ALTER TABLE PlaybackStateEntity ADD COLUMN subSpeed REAL NOT NULL DEFAULT 1")
   }
 }
 
 private object MIGRATION2to3 : Migration(2, 3) {
   override fun migrate(db: SupportSQLiteDatabase) {
-    db.execSQL("ALTER TABLE PlaybackStateEntity ADD COLUMN playbackSpeed REAL NOT NULL DEFAULT 0")
+    db.execSQL("ALTER TABLE PlaybackStateEntity ADD COLUMN playbackSpeed REAL NOT NULL DEFAULT 1")
   }
 }
 

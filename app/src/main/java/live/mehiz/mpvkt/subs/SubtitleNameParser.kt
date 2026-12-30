@@ -8,12 +8,12 @@ object SubtitleNameParser {
 
   private val NOISE = Regex(
     "(?i)\\b(2160p|1080p|720p|480p|4k|uhd|x264|x265|h\\.?264|h\\.?265|hevc|av1|bluray|blu-ray|" +
-      "brrip|bdrip|webrip|web-dl|webdl|web|hdrip|dvdrip|hdtv|aac|ac3|eac3|dts|atmos|10bit|hdr|" +
-      "remux|proper|repack|extended|unrated|yify|yts|rarbg)\\b.*$",
+      "brrip|bdrip|webrip|web-dl|webdl|hdrip|dvdrip|hdtv|aac|ac3|eac3|dts|atmos|10bit|" +
+      "remux|repack|unrated|yify|yts|rarbg)\\b.*$",
   )
   private val EXTENSIONS = setOf("mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts", "flv", "wmv", "3gp", "mpg", "mpeg")
-  private val SERIES = Regex("""[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})""")
-  private val CROSS = Regex("""(\d{1,2})x(\d{2,3})""")
+  private val SERIES = Regex("""\b[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})\b""")
+  private val CROSS = Regex("""\b(\d{1,2})x(\d{2,3})\b""")
 
   /** "Movie.Name.2019.1080p.BluRay.x264.mkv" becomes "Movie Name 2019". */
   fun searchQueryFrom(fileName: String): String {
@@ -24,6 +24,7 @@ object SubtitleNameParser {
     cleaned = NOISE.replace(cleaned, " ")
     // season and episode are searched separately, see seasonEpisode
     cleaned = SERIES.replace(cleaned, " ")
+    cleaned = CROSS.replace(cleaned, " ")
     cleaned = cleaned
       .replace('.', ' ')
       .replace(Regex("""[()\-]"""), " ")

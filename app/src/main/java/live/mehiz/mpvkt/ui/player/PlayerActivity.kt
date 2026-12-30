@@ -194,18 +194,21 @@ class PlayerActivity : AppCompatActivity() {
             } else {
               window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            if (isPipSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && service != null) {
+              runCatching { setPictureInPictureParams(createPipParams()) }
+            }
           }
           .launchIn(this)
 
         mpv.propFlow<Boolean>("eof-reached")
           .filter { it == true && playerPreferences.closeAfterReachingEndOfVideo.get() }
-          .onEach { finishAndRemoveTask() }
+          .onEach { finish() }
           .launchIn(this)
 
         mpv.propFlow<Double>("video-params/aspect")
           .filterNotNull()
           .filter { isPipSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O }
-          .onEach { setPictureInPictureParams(createPipParams()) }
+          .onEach { runCatching { setPictureInPictureParams(createPipParams()) } }
           .launchIn(this)
 
         mpv.eventFlow
@@ -230,7 +233,9 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun initialBrightness(): Float = runCatching {
-    Settings.System.getFloat(contentResolver, Settings.System.SCREEN_BRIGHTNESS).normalize(0f, 255f, 0f, 1f)
+    Settings.System.getFloat(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+      .normalize(0f, 255f, 0f, 1f)
+      .coerceIn(0f, 1f)
   }.getOrElse { 0f }
 
   @Suppress("DEPRECATION")
@@ -242,12 +247,14 @@ class PlayerActivity : AppCompatActivity() {
   @Suppress("DEPRECATION")
   private fun setSoftwareKeyboard(action: PlayerViewModel.KeyboardAction) {
     val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-    val show = when (action) {
-      PlayerViewModel.KeyboardAction.Show -> true
-      PlayerViewModel.KeyboardAction.Hide -> false
-      PlayerViewModel.KeyboardAction.Toggle -> !imm.isActive
+    when (action) {
+      PlayerViewModel.KeyboardAction.Show ->
+        imm.showSoftInput(window.decorView, InputMethodManager.SHOW_IMPLICIT)
+      PlayerViewModel.KeyboardAction.Hide ->
+        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+      PlayerViewModel.KeyboardAction.Toggle ->
+        imm.toggleSoftInput(InputMethodManager.SHOW_IMPLICIT, 0)
     }
-    imm.toggleSoftInput(if (show) InputMethodManager.SHOW_FORCED else InputMethodManager.SHOW_IMPLICIT, 0)
   }
 
   private fun changeBrightnessTo(brightness: Float) {
@@ -283,8 +290,12 @@ class PlayerActivity : AppCompatActivity() {
   override fun onDestroy() {
     Log.d(TAG, "Exiting")
     resolver.cancel()
+    pipReceiver?.let {
+      runCatching { unregisterReceiver(it) }
+      pipReceiver = null
+    }
     if (isFinishing) service?.stopPlayback()
-    unbindService(serviceConnection)
+    runCatching { unbindService(serviceConnection) }
     service = null
     super.onDestroy()
   }
@@ -309,17 +320,19 @@ class PlayerActivity : AppCompatActivity() {
     windowInsetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      window.attributes.layoutInDisplayCutoutMode = if (playerPreferences.drawOverDisplayCutout.get()) {
-        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-      } else {
-        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = if (playerPreferences.drawOverDisplayCutout.get()) {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        } else {
+          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+        }
       }
     }
 
     service?.exitBackground() ?: return
     restoreBrightness()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isPipSupported) {
-      setPictureInPictureParams(createPipParams())
+      runCatching { setPictureInPictureParams(createPipParams()) }
     }
   }
 
@@ -354,19 +367,30 @@ class PlayerActivity : AppCompatActivity() {
       !playerManager.playback.paused.value &&
       playerPreferences.automaticallyEnterPip.get()
 
+  private fun enterPipSafely() {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        enterPictureInPictureMode(createPipParams())
+      } else {
+        @Suppress("DEPRECATION")
+        enterPictureInPictureMode()
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to enter PiP: ${e.message}")
+    }
+  }
+
   @SuppressLint("NewApi")
   override fun onUserLeaveHint() {
-    if (shouldEnterPip) enterPictureInPictureMode()
+    if (shouldEnterPip) enterPipSafely()
     super.onUserLeaveHint()
   }
 
   @SuppressLint("NewApi")
   @Deprecated("Deprecated in Java")
   override fun onBackPressed() {
-    if (shouldEnterPip) {
-      if (viewModel.sheetShown.value == Sheets.None && viewModel.panelShown.value == Panels.None) {
-        enterPictureInPictureMode()
-      }
+    if (shouldEnterPip && viewModel.sheetShown.value == Sheets.None && viewModel.panelShown.value == Panels.None) {
+      enterPipSafely()
     } else {
       @Suppress("DEPRECATION")
       super.onBackPressed()
@@ -468,23 +492,26 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   @RequiresApi(Build.VERSION_CODES.O)
-  fun createPipParams(): PictureInPictureParams {
+  fun createPipParams(pausedOverride: Boolean? = null): PictureInPictureParams {
+    val isPaused = pausedOverride ?: playerManager.playback.paused.value
     val builder = PictureInPictureParams.Builder()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       builder.setTitle(mpv.getPropertyString("media-title") ?: service?.fileName)
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       val autoEnter = playerPreferences.automaticallyEnterPip.get()
-      val playing = !playerManager.playback.paused.value
+      val playing = !isPaused
       builder.setAutoEnterEnabled(playing && autoEnter)
       builder.setSeamlessResizeEnabled(playing && autoEnter)
     }
-    builder.setActions(createPipActions(this, playerManager.playback.paused.value))
+    builder.setActions(createPipActions(this, isPaused))
     builder.setSourceRectHint(pipRect)
     mpv.getPropertyInt("video-params/h")?.let { height ->
-      val width = height * (player.getVideoOutAspect() ?: return@let)
-      val rational = Rational(height, width.toInt()).toFloat()
-      if (rational in 0.42..2.38) builder.setAspectRatio(Rational(width.toInt(), height))
+      val width = (height * (player.getVideoOutAspect() ?: return@let)).toInt()
+      if (width > 0 && height > 0) {
+        val ratio = width.toFloat() / height.toFloat()
+        if (ratio in 0.42f..2.38f) builder.setAspectRatio(Rational(width, height))
+      }
     }
     return builder.build()
   }
@@ -492,7 +519,7 @@ class PlayerActivity : AppCompatActivity() {
   override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
     if (!isInPictureInPictureMode) {
       pipReceiver?.let {
-        unregisterReceiver(it)
+        runCatching { unregisterReceiver(it) }
         pipReceiver = null
       }
       super.onPictureInPictureModeChanged(false, newConfig)
@@ -503,24 +530,38 @@ class PlayerActivity : AppCompatActivity() {
       return
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      setPictureInPictureParams(createPipParams())
+      runCatching { setPictureInPictureParams(createPipParams()) }
     }
     viewModel.hideControls()
     viewModel.hideSeekBar()
     viewModel.isBrightnessSliderShown.update { false }
     viewModel.isVolumeSliderShown.update { false }
     viewModel.sheetShown.update { Sheets.None }
+    pipReceiver?.let { runCatching { unregisterReceiver(it) } }
     pipReceiver = object : BroadcastReceiver() {
       override fun onReceive(context: Context?, intent: Intent?) {
-        if (intent == null || intent.action != PIP_INTENTS_FILTER) return
-        when (intent.getIntExtra(PIP_INTENT_ACTION, 0)) {
-          PIP_PAUSE -> viewModel.pause()
-          PIP_PLAY -> viewModel.unpause()
-          PIP_FF -> viewModel.handleRightDoubleTap()
-          PIP_FR -> viewModel.handleLeftDoubleTap()
+        if (intent == null || intent.action != PIP_INTENTS_FILTER || service == null || isDestroyed) return
+        val pausedOverride = when (intent.getIntExtra(PIP_INTENT_ACTION, 0)) {
+          PIP_PAUSE -> {
+            viewModel.pause()
+            true
+          }
+          PIP_PLAY -> {
+            viewModel.unpause()
+            false
+          }
+          PIP_FF -> {
+            viewModel.rightSeek()
+            null
+          }
+          PIP_FR -> {
+            viewModel.leftSeek()
+            null
+          }
+          else -> null
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          setPictureInPictureParams(createPipParams())
+          runCatching { setPictureInPictureParams(createPipParams(pausedOverride)) }
         }
       }
     }
@@ -559,36 +600,52 @@ class PlayerActivity : AppCompatActivity() {
 
   override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
     if (service == null) return super.onKeyDown(keyCode, event)
-    when (keyCode) {
+    return when (keyCode) {
       KeyEvent.KEYCODE_VOLUME_UP -> {
         viewModel.changeVolumeBy(1)
         viewModel.displayVolumeSlider()
+        true
       }
 
       KeyEvent.KEYCODE_VOLUME_DOWN -> {
         viewModel.changeVolumeBy(-1)
         viewModel.displayVolumeSlider()
+        true
       }
 
-      KeyEvent.KEYCODE_DPAD_RIGHT -> viewModel.handleRightDoubleTap()
+      KeyEvent.KEYCODE_DPAD_RIGHT -> {
+        viewModel.handleRightDoubleTap()
+        true
+      }
 
-      KeyEvent.KEYCODE_DPAD_LEFT -> viewModel.handleLeftDoubleTap()
+      KeyEvent.KEYCODE_DPAD_LEFT -> {
+        viewModel.handleLeftDoubleTap()
+        true
+      }
 
-      KeyEvent.KEYCODE_SPACE -> viewModel.pauseUnpause()
+      KeyEvent.KEYCODE_SPACE -> {
+        if (event?.repeatCount == 0) viewModel.pauseUnpause()
+        true
+      }
 
-      KeyEvent.KEYCODE_MEDIA_STOP -> finishAndRemoveTask()
+      KeyEvent.KEYCODE_MEDIA_STOP -> {
+        if (event?.repeatCount == 0) finish()
+        true
+      }
 
-      KeyEvent.KEYCODE_MEDIA_REWIND -> viewModel.handleLeftDoubleTap()
+      KeyEvent.KEYCODE_MEDIA_REWIND -> {
+        viewModel.handleLeftDoubleTap()
+        true
+      }
 
-      KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> viewModel.handleRightDoubleTap()
+      KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+        viewModel.handleRightDoubleTap()
+        true
+      }
 
       // other keys should be bound by the user in input.conf ig
-      else -> {
-        event?.let { player.onKey(it) }
-        super.onKeyDown(keyCode, event)
-      }
+      else -> (event?.let { player.onKey(it) } == true) || super.onKeyDown(keyCode, event)
     }
-    return true
   }
 
   override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean =

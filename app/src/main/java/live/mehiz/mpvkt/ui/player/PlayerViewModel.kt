@@ -84,6 +84,8 @@ class PlayerViewModel(
         }
         if (buttons.isNotEmpty()) eventChannel.send(Event.SetupCustomButtons(buttons))
         _customButtons.update { _ -> CustomButtonsUiState.Success(buttons) }
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
       } catch (e: Exception) {
         Log.e(TAG, e.message ?: "Unable to fetch buttons")
         _customButtons.update { _ -> CustomButtonsUiState.Error(e.message ?: "Unable to fetch buttons") }
@@ -191,7 +193,7 @@ class PlayerViewModel(
   private val _isSeekingForwards = MutableStateFlow(false)
   val isSeekingForwards = _isSeekingForwards.asStateFlow()
 
-  private val doubleTapToSeekDuration = gesturePreferences.doubleTapToSeekDuration.get()
+  private val doubleTapToSeekDuration get() = gesturePreferences.doubleTapToSeekDuration.get()
 
   fun updateSeekAmount(amount: Int) {
     _doubleTapSeekAmount.update { amount }
@@ -210,7 +212,8 @@ class PlayerViewModel(
     _doubleTapSeekAmount.update {
       when {
         seek.absolute -> seek.offset
-        (seek.offset < 0 && it < 0) || playback.position.value + seek.offset > playback.duration.value -> 0
+        playback.position.value + seek.offset < 0 ||
+          playback.position.value + seek.offset > playback.duration.value -> 0
         else -> it + seek.offset
       }
     }

@@ -5,8 +5,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class ChapterNode(val time: Float, val title: String = "") {
-  fun toSegment(): Segment = Segment(title, time)
+data class ChapterNode(val time: Float, val title: String? = null) {
+  fun toSegment(): Segment = Segment(title.orEmpty(), time)
 }
 
 @Serializable
@@ -17,7 +17,7 @@ data class TrackNode(
   val title: String? = null,
   val lang: String? = null,
   val image: Boolean? = null,
-  @SerialName("albumArt") val albumArt: Boolean? = null,
+  @SerialName("albumart") val albumArt: Boolean? = null,
   val default: Boolean? = null,
   val forced: Boolean? = null,
   val dependent: Boolean? = null,

@@ -40,7 +40,7 @@ class WyzieSubtitles(
   @Volatile var currentVideoUri: Uri? = null
 
   // subtitle paths already handed to mpv for the current video, so auto-load never duplicates
-  private val loadedPaths = mutableSetOf<String>()
+  private val loadedPaths = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
   fun onNewVideo(uri: Uri?) {
     currentVideoUri = uri
@@ -83,18 +83,40 @@ class WyzieSubtitles(
   /** Where a downloaded subtitle actually landed; [besideVideo] is false on fallback. */
   data class SavedSubtitle(val file: File, val besideVideo: Boolean)
 
+  private fun writeAtomic(target: File, bytes: ByteArray) {
+    val parent = target.parentFile ?: error("No parent directory for ${target.absolutePath}")
+    val temp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
+    try {
+      temp.writeBytes(bytes)
+      if (!temp.renameTo(target)) {
+        temp.copyTo(target, overwrite = true)
+        temp.delete()
+      }
+    } catch (e: Exception) {
+      temp.delete()
+      throw e
+    }
+  }
+
   suspend fun downloadAndLoad(sub: WyzieSub, mediaTitle: String): SavedSubtitle =
     withContext(Dispatchers.IO) {
-      val text = client.download(sub).toUtf8Text()
-      val videoFile = resolveVideoFile()
+      val videoUri = currentVideoUri
+      val rawBytes = client.download(sub)
+      val format = sub.format.lowercase().replace(Regex("[^a-z0-9]"), "")
+      val isBinary = format in BINARY_FORMATS ||
+        (rawBytes.size >= 2 && rawBytes[0] == 0x50.toByte() && rawBytes[1] == 0x4B.toByte()) ||
+        (rawBytes.size >= 2 && rawBytes[0] == 0x1F.toByte() && rawBytes[1] == 0x8B.toByte())
+      val payload = if (isBinary) rawBytes else rawBytes.toUtf8Text().toByteArray(Charsets.UTF_8)
+      val videoFile = resolveVideoFile(videoUri)
+      val stillSameVideo = videoUri == currentVideoUri
       if (videoFile != null) {
         val beside = File(videoFile.parentFile, besideVideoName(sub, videoFile.name))
         try {
-          beside.writeText(text, Charsets.UTF_8)
+          writeAtomic(beside, payload)
           // make it visible to file managers / MediaStore straight away
           MediaScannerConnection.scanFile(context, arrayOf(beside.absolutePath), null, null)
-          remember(beside)
-          loadOnce(beside)
+          remember(videoUri, beside)
+          if (stillSameVideo) loadOnce(beside)
           Log.i(TAG, "subtitle saved beside video: ${beside.absolutePath}")
           return@withContext SavedSubtitle(beside, besideVideo = true)
         } catch (e: Exception) {
@@ -103,13 +125,13 @@ class WyzieSubtitles(
           Log.w(TAG, "beside-video write failed (${beside.absolutePath}): ${e.message}")
         }
       } else {
-        Log.w(TAG, "could not resolve video folder for $currentVideoUri; using app folder")
+        Log.w(TAG, "could not resolve video folder for $videoUri; using app folder")
       }
       val directory = File(context.filesDir, SUBTITLE_DIRECTORY).apply { mkdirs() }
       val file = File(directory, fileNameFor(sub, mediaTitle))
-      file.writeText(text, Charsets.UTF_8)
-      remember(file)
-      loadOnce(file)
+      writeAtomic(file, payload)
+      remember(videoUri, file)
+      if (stillSameVideo) loadOnce(file)
       SavedSubtitle(file, besideVideo = false)
     }
 
@@ -118,13 +140,15 @@ class WyzieSubtitles(
    * folder for `<video>.*.<subtitle ext>`. Called after the file loads; no-op for streams.
    */
   fun autoLoadForCurrentVideo() {
-    val remembered = recall()?.takeIf { it.isFile }
+    val videoUri = currentVideoUri
+    val remembered = recall(videoUri)?.takeIf { it.isFile }
     if (remembered != null) {
-      loadOnce(remembered)
+      if (videoUri == currentVideoUri) loadOnce(remembered)
       return
     }
-    val videoFile = resolveVideoFile() ?: return
+    val videoFile = resolveVideoFile(videoUri) ?: return
     val base = videoFile.name.substringBeforeLast('.')
+    if (base.isBlank()) return
     val match = videoFile.parentFile?.listFiles()
       ?.filter {
         it.isFile && it.name.startsWith("$base.") &&
@@ -133,8 +157,8 @@ class WyzieSubtitles(
       ?.sortedBy { it.name }
       ?.firstOrNull()
     if (match != null) {
-      remember(match)
-      loadOnce(match)
+      remember(videoUri, match)
+      if (videoUri == currentVideoUri) loadOnce(match)
     }
   }
 
@@ -142,16 +166,14 @@ class WyzieSubtitles(
     if (loadedPaths.add(file.absolutePath)) tracks.addSubtitleFile(file.absolutePath)
   }
 
-  private fun mappingKey(): String? = currentVideoUri?.toString()
-
-  private fun remember(file: File) {
-    val key = mappingKey() ?: return
+  private fun remember(uri: Uri?, file: File) {
+    val key = uri?.toString() ?: return
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
       .putString(key, file.absolutePath).apply()
   }
 
-  private fun recall(): File? {
-    val key = mappingKey() ?: return null
+  private fun recall(uri: Uri?): File? {
+    val key = uri?.toString() ?: return null
     val path = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key, null)
     return path?.let { File(it) }
   }
@@ -164,10 +186,10 @@ class WyzieSubtitles(
    * named secondary volume) and likewise only trusted when the video file exists there —
    * a fabricated primary-storage path for an SD file is never returned.
    */
-  private fun resolveVideoFile(): File? {
-    val uri = currentVideoUri ?: return null
+  private fun resolveVideoFile(targetUri: Uri? = currentVideoUri): File? {
+    val uri = targetUri ?: return null
     when (uri.scheme) {
-      "file" -> return uri.path?.let { File(it) }?.takeIf { it.parentFile?.isDirectory == true }
+      "file" -> return uri.path?.let { File(it) }?.takeIf { it.isFile && it.parentFile?.isDirectory == true }
       "content" -> Unit
       else -> return null // http(s) stream: no folder beside it
     }
@@ -223,7 +245,7 @@ class WyzieSubtitles(
 
   private fun besideVideoName(sub: WyzieSub, videoName: String): String {
     val base = videoName.substringBeforeLast('.').ifBlank { "subtitle" }
-    val language = sub.language.ifBlank { "und" }.replace(Regex("[^A-Za-z-]"), "")
+    val language = sub.language.replace(Regex("[^A-Za-z-]"), "").ifBlank { "und" }
     val format = sub.format.ifBlank { "srt" }.lowercase()
       .replace(Regex("[^a-z0-9]"), "").ifBlank { "srt" }
     return "$base.$language.$format"
@@ -244,7 +266,7 @@ class WyzieSubtitles(
       .trim()
       .replace(' ', '_')
       .ifBlank { "subtitle" }
-    val language = sub.language.ifBlank { "und" }.replace(Regex("""[^A-Za-z-]"""), "")
+    val language = sub.language.replace(Regex("""[^A-Za-z-]"""), "").ifBlank { "und" }
     val id = sub.id.ifBlank { sub.url.hashCode().toString() }
       .replace(Regex("""[^A-Za-z0-9]"""), "")
       .take(24)
@@ -259,6 +281,7 @@ class WyzieSubtitles(
     private const val SUBTITLE_DIRECTORY = "subtitles"
     private const val PREFS = "wyzie_subtitle_map"
     private val SUBTITLE_EXTENSIONS = setOf("srt", "ass", "ssa", "vtt", "sub")
+    private val BINARY_FORMATS = setOf("sup", "pgs", "idx", "zip", "gz")
   }
 }
 

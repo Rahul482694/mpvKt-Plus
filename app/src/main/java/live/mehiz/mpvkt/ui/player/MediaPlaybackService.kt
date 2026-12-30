@@ -143,7 +143,8 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   private var positionMs: Long
     get() = (mpv.prop["time-pos"] ?: 0L) * 1000L
     set(value) {
-      mpv.command("seek", (value / 1000f).toString(), "absolute")
+      val clamped = if (durationMs > 0L) value.coerceIn(0L, durationMs) else value.coerceAtLeast(0L)
+      mpv.command("seek", (clamped / 1000f).toString(), "absolute")
     }
 
   private lateinit var mediaSession: MediaSessionCompat
@@ -158,6 +159,8 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) paused = true
     }
   }
+
+  private fun isShutdown() = isStopping || !mpv.isInitialized
 
   override fun onCreate() {
     super.onCreate()
@@ -234,12 +237,15 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   }
 
   override fun onDestroy() {
+    isStopping = true
     scope.cancel()
-    unregisterReceiver(noisyReceiver)
+    ioScope.cancel()
+    runCatching { unregisterReceiver(noisyReceiver) }
     mediaSession.release()
     abandonAudioFocus()
-    playerManager.thumbnailer.close()
-    mpv.close()
+    playerManager.thumbnailer.close {
+      runCatching { mpv.close() }
+    }
     super.onDestroy()
   }
 
@@ -248,12 +254,24 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     val path = getPlayableUri(intent) ?: return
     if (fileName.isNotBlank()) saveState()
     fileLoaded = false
+    originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
+    mediaThumbnail = null
     playIntent = intent
+    restoreAudioFocus = {}
     playerManager.thumbnailer.sourceUri = intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM)
     playerManager.wyzie.onNewVideo(intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM))
     // headers and the separate audio track must be in place before mpv opens the stream
     applyStreamOptions(intent)
-    if (hasSurface) mpv.command("loadfile", path) else pendingFile = path
+    if (hasSurface) {
+      mpv.command("loadfile", path)
+    } else {
+      pendingFile?.takeIf { it.startsWith("fdclose://") }?.let { prev ->
+        prev.removePrefix("fdclose://").toIntOrNull()?.let { fd ->
+          runCatching { android.os.ParcelFileDescriptor.adoptFd(fd).close() }
+        }
+      }
+      pendingFile = path
+    }
     // Quality switch while paused stays paused at the same position.
     paused = intent.getBooleanExtra(HomeScreen.EXTRA_START_PAUSED, false)
     requestAudioFocus()
@@ -272,14 +290,19 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
   fun enterBackground() {
     if (isForeground || isStopping) return
-    mediaThumbnail = mpv.grabThumbnail(1080)
-    ServiceCompat.startForeground(
-      this,
-      NOTIFICATION_ID,
-      createNotification(),
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
-    )
-    isForeground = true
+    try {
+      mediaThumbnail = runCatching { mpv.grabThumbnail(1080) }.getOrNull()
+      updateMediaSessionMetadata()
+      ServiceCompat.startForeground(
+        this,
+        NOTIFICATION_ID,
+        createNotification(),
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
+      )
+      isForeground = true
+    } catch (e: Exception) {
+      Log.w(TAG, "enterBackground failed: ${e.message}")
+    }
   }
 
   fun exitBackground() {
@@ -507,8 +530,11 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       if (!fileManager.exists(destDir)) fileManager.createDir(fileManager.fromPath(cachePath), "fonts")
 
       if (fileManager.findFile(destDir, "subfont.ttf") == null) {
-        resources.assets.open("subfont.ttf")
-          .copyTo(File("$cachePath/fonts/subfont.ttf").outputStream())
+        resources.assets.open("subfont.ttf").use { input ->
+          File("$cachePath/fonts/subfont.ttf").outputStream().use { output ->
+            input.copyTo(output)
+          }
+        }
       }
 
       fileManager.copyDirectoryWithContent(fontsDir, destDir, false)
@@ -518,7 +544,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   }
 
   fun setupCustomButtons(buttons: List<CustomButtonEntity>) {
-    val scriptsDir = fileManager.createDir(fileManager.fromPath(filesDir.path), "scripts")!!
+    val scriptsDir = fileManager.createDir(fileManager.fromPath(filesDir.path), "scripts") ?: return
 
     val customButtonsContent = buildString {
       appendLine("local lua_modules = mp.find_config_file('scripts')")
@@ -554,7 +580,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
     Intent.ACTION_SEND -> {
       if (intent.hasExtra(Intent.EXTRA_STREAM)) {
-        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)!!.resolveUri(this)
+        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.resolveUri(this)
       } else {
         intent.getStringExtra(Intent.EXTRA_TEXT)?.let {
           val uri = it.trim().toUri()
@@ -569,13 +595,17 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   private fun getFileName(intent: Intent): String {
     intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)?.let { return it }
     val uri = if (intent.type == "text/plain") {
-      intent.getStringExtra(Intent.EXTRA_TEXT)!!.toUri()
+      intent.getStringExtra(Intent.EXTRA_TEXT)?.toUri()
     } else {
       (intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM))
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && uri != null) {
-      contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) return cursor.getString(0)
+      runCatching {
+        contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null)?.use { cursor ->
+          if (cursor.moveToFirst() && !cursor.isNull(0)) {
+            cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { return it }
+          }
+        }
       }
     }
     return uri?.lastPathSegment?.substringAfterLast("/") ?: uri?.path ?: ""
@@ -609,7 +639,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     // some streams report an end while they are still opening, so wait and look again
     scope.launch {
       delay(2000)
-      if (playIntent !== intent || fileLoaded || mpv.getPropertyString("idle-active") != "yes") return@launch
+      if (isShutdown() || playIntent !== intent || fileLoaded || mpv.getPropertyString("idle-active") != "yes") {
+        return@launch
+      }
       // a cached stream address may have expired, resolve it again next time
       intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)?.let { forgetStream(this@MediaPlaybackService, it) }
       Toast.makeText(this@MediaPlaybackService, R.string.player_load_failed, Toast.LENGTH_LONG).show()
@@ -621,11 +653,13 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     fileLoaded = true
     fileName = getFileName(intent)
     originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
+    val hasExplicitPosition = intent.extras?.containsKey("position") == true
     setIntentExtras(intent.extras)
     val title = mpv.getPropertyString("media-title")
     if (intent.getStringExtra("title") == null && (title.isNullOrBlank() || title.isDigitsOnly())) {
       mpv.setPropertyString("force-media-title", fileName)
     }
+    val hasAudioUrls = !intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS).isNullOrEmpty()
     intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS)?.let { audios ->
       val titles = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_TITLES)
       val langs = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_LANGS)
@@ -638,11 +672,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         ?.takeIf { it >= 0 }
         ?: langs?.indexOfFirst { it == preferred }?.takeIf { it >= 0 }
         ?: 0
-      // Original (or the language kept across a quality switch) starts
-      // playing; dubs are added unselected for the audio sheet. Tapping one
-      // switches aid in place, keeping position, quality and subtitles.
       ioScope.launch {
         audios.forEachIndexed { index, url ->
+          if (isShutdown() || playIntent !== intent) return@launch
           mpv.command(
             "audio-add",
             url,
@@ -656,11 +688,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_URLS)?.let { captions ->
       val titles = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_TITLES)
       val langs = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_LANGS)
-      // downloaded off the main thread; "auto" adds them without switching them on.
-      // Title/lang are passed so the subtitle sheet shows a clean name like
-      // "English (auto-generated)", not the caption URL.
       ioScope.launch {
         captions.forEachIndexed { index, url ->
+          if (isShutdown() || playIntent !== intent) return@launch
           mpv.command(
             "sub-add",
             url,
@@ -674,16 +704,27 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     // downloaded subtitle beside the video (or remembered from before) loads again on reopen;
     // skipped when the picker already handed subtitles over in the intent extras
     if (intent.extras?.containsKey("subs") != true) {
-      ioScope.launch { playerManager.wyzie.autoLoadForCurrentVideo() }
+      ioScope.launch {
+        if (!isShutdown() && playIntent === intent) playerManager.wyzie.autoLoadForCurrentVideo()
+      }
     }
     val name = fileName
-    ioScope.launch { loadVideoPlaybackState(name) }
+    ioScope.launch {
+      loadVideoPlaybackState(
+        mediaTitle = name,
+        expectedIntent = intent,
+        restorePosition = !hasExplicitPosition,
+        restoreAudio = !hasAudioUrls,
+      )
+    }
   }
 
   private fun setIntentExtras(extras: android.os.Bundle?) {
     if (extras == null) return
 
-    mpv.setPropertyInt("time-pos", extras.getInt("position", 0) / 1000)
+    if (extras.containsKey("position")) {
+      mpv.setPropertyInt("time-pos", extras.getInt("position", 0) / 1000)
+    }
 
     if (extras.containsKey("subs")) {
       val subList = Utils.getParcelableArray<Uri>(extras, "subs")
@@ -698,6 +739,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     }
   }
 
+  private fun trackIdOrDefault(property: String, default: Int = -1): Int =
+    mpv.getPropertyString(property)?.toIntOrNull() ?: default
+
   fun saveState() {
     val name = fileName
     // a file that never loaded must not overwrite the saved position
@@ -707,19 +751,20 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     val duration = mpv.prop["duration"] ?: 0
     val snapshot = PlaybackStateEntity(
       mediaTitle = name,
-      // 0 means finished, -1 means not started
+      // 0 means finished, -1 means not started; live/unknown duration keeps current pos
       lastPosition = when {
         pos <= 0 -> NOT_STARTED
+        duration <= 0 -> pos
         pos < duration - 1 -> pos
         else -> 0
       },
       playbackSpeed = mpv.prop["speed"] ?: 1.0,
-      sid = mpv.prop["sid"] ?: 0,
+      sid = trackIdOrDefault("sid", -1),
       subDelay = delayMs("sub-delay"),
       subSpeed = mpv.prop["sub-speed"] ?: 1.0,
-      secondarySid = mpv.prop["secondary-sid"] ?: 0,
+      secondarySid = trackIdOrDefault("secondary-sid", -1),
       secondarySubDelay = delayMs("secondary-sub-delay"),
-      aid = mpv.prop["aid"] ?: 0,
+      aid = trackIdOrDefault("aid", -1),
       audioDelay = delayMs("audio-delay"),
     )
     ioScope.launch {
@@ -741,9 +786,15 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
   private fun delayMs(property: String): Int = ((mpv.prop[property] ?: 0.0) * 1000).toInt()
 
-  private suspend fun loadVideoPlaybackState(mediaTitle: String) {
+  private suspend fun loadVideoPlaybackState(
+    mediaTitle: String,
+    expectedIntent: Intent,
+    restorePosition: Boolean,
+    restoreAudio: Boolean,
+  ) {
     if (mediaTitle.isBlank()) return
     val state = playbackStateRepository.getVideoDataByTitle(mediaTitle)
+    if (isShutdown() || playIntent !== expectedIntent) return
     val getDelay: (Int, Int?) -> Double = { preferenceDelay, stateDelay ->
       (stateDelay ?: preferenceDelay) / 1000.0
     }
@@ -754,23 +805,29 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       // -1: no track choice was saved. Audio is never restored to "off".
       if (it.sid >= 0) mpv.prop("sid", it.sid)
       if (it.secondarySid >= 0) mpv.prop("secondary-sid", it.secondarySid)
-      if (it.aid > 0) mpv.prop("aid", it.aid)
+      if (restoreAudio && it.aid > 0) mpv.prop("aid", it.aid)
       mpv.prop("sub-delay", subDelay)
       mpv.prop("secondary-sub-delay", secondarySubDelay)
-      mpv.prop("speed", it.playbackSpeed)
+      if (it.playbackSpeed > 0.0) mpv.prop("speed", it.playbackSpeed)
       mpv.prop("audio-delay", audioDelay)
     }
-    if (playerPreferences.savePositionOnQuit.get()) {
+    if (restorePosition && playerPreferences.savePositionOnQuit.get()) {
       state?.lastPosition?.let { if (it > 0) mpv.prop("time-pos", it) }
     }
-    mpv.prop("sub-speed", state?.subSpeed ?: subtitlesPreferences.defaultSubSpeed.get().toDouble())
+    val subSpeed = state?.subSpeed?.takeIf { it > 0.0 } ?: subtitlesPreferences.defaultSubSpeed.get().toDouble()
+    mpv.prop("sub-speed", subSpeed)
   }
+
+  private var isDucked = false
 
   private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener {
     when (it) {
-      AudioManager.AUDIOFOCUS_LOSS,
-      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-      -> {
+      AudioManager.AUDIOFOCUS_LOSS -> {
+        paused = true
+        restoreAudioFocus = {}
+      }
+
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
         val oldRestore = restoreAudioFocus
         val wasPaused = paused
         paused = true
@@ -781,8 +838,18 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       }
 
       AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-        mpv.command("multiply", "volume", "0.5")
-        restoreAudioFocus = { mpv.command("multiply", "volume", "2") }
+        if (!isDucked) {
+          isDucked = true
+          val oldRestore = restoreAudioFocus
+          mpv.command("multiply", "volume", "0.5")
+          restoreAudioFocus = {
+            oldRestore()
+            if (isDucked) {
+              mpv.command("multiply", "volume", "2")
+              isDucked = false
+            }
+          }
+        }
       }
 
       AudioManager.AUDIOFOCUS_GAIN -> {
@@ -813,6 +880,11 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   private fun abandonAudioFocus() {
     audioFocusRequest?.let { AudioManagerCompat.abandonAudioFocusRequest(audioManager, it) }
     audioFocusRequest = null
+    if (isDucked && mpv.isInitialized) {
+      mpv.command("multiply", "volume", "2")
+      isDucked = false
+    }
+    restoreAudioFocus = {}
   }
 
   private fun runGesture(gesture: SingleActionGesture, direction: Int, key: CustomKeyCodes) {
@@ -881,13 +953,14 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   }
 
   private fun updatePlaybackState() {
+    val currentSpeed = if (paused) 0f else (mpv.getPropertyDouble("speed")?.toFloat() ?: 1.0f)
     mediaSession.setPlaybackState(
       PlaybackStateCompat.Builder()
         .setActions(availableActions)
         .setState(
           if (paused) PlaybackStateCompat.STATE_PAUSED else PlaybackStateCompat.STATE_PLAYING,
           positionMs,
-          1.0f,
+          currentSpeed,
         )
         .build(),
     )
@@ -925,7 +998,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
     return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
       .setContentTitle(mediaTitle)
-      .setContentText(mediaArtist?.ifBlank { getString(R.string.notification_playing) })
+      .setContentText(mediaArtist?.takeIf { it.isNotBlank() } ?: getString(R.string.notification_playing))
       .setSmallIcon(R.drawable.ic_launcher_foreground_monochrome)
       .setLargeIcon(mediaThumbnail)
       .setContentIntent(openPlayer)

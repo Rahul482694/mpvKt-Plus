@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -45,7 +46,9 @@ internal data class AppRelease(
 // checks again, so a release published since the last open prompts at
 // once. "Later" only hides the prompt for this session; the next app
 // open asks again while the old version is still installed.
+@Volatile
 private var checkedThisProcess = false
+@Volatile
 private var dismissedThisProcess: String? = null
 
 private fun versionParts(v: String): List<Int> =
@@ -74,17 +77,22 @@ internal suspend fun checkForAppUpdate(
   force: Boolean = false,
 ): AppRelease? = withContext(Dispatchers.IO) {
   if (!force && checkedThisProcess) return@withContext null
-  checkedThisProcess = true
+  var conn: HttpURLConnection? = null
   try {
-    val conn = URL(
+    conn = URL(
       "https://api.github.com/repos/Rahul482694/mpvKt-Plus/releases/latest",
     ).openConnection() as HttpURLConnection
     conn.connectTimeout = 15_000
     conn.readTimeout = 15_000
     conn.setRequestProperty("Accept", "application/vnd.github+json")
     conn.setRequestProperty("User-Agent", "mpvKt/${BuildConfig.VERSION_NAME}")
-    if (conn.responseCode != 200) return@withContext null
-    val json = JSONObject(conn.inputStream.bufferedReader().readText())
+    if (conn.responseCode != 200) {
+      runCatching { conn.errorStream?.close() }
+      return@withContext null
+    }
+    val body = conn.inputStream.bufferedReader().use { it.readText() }
+    checkedThisProcess = true
+    val json = JSONObject(body)
     val version = json.optString("tag_name").removePrefix("v")
     if (version.isBlank() || !isNewerVersion(version, BuildConfig.VERSION_NAME)) {
       return@withContext null
@@ -101,7 +109,7 @@ internal suspend fun checkForAppUpdate(
     var apkSize = 0L
     for (i in 0 until assets.length()) {
       val asset = assets.getJSONObject(i)
-      val name = asset.optString("name")
+      val name = File(asset.optString("name")).name
       if (name.endsWith(".apk") && name.contains(abi) && !name.contains("debug")) {
         apkUrl = asset.optString("browser_download_url")
         apkName = name
@@ -117,9 +125,13 @@ internal suspend fun checkForAppUpdate(
       apkName = apkName,
       apkSize = apkSize,
     )
+  } catch (ce: kotlinx.coroutines.CancellationException) {
+    throw ce
   } catch (t: Throwable) {
     Log.w("mpvKt", "update check failed", t)
     null
+  } finally {
+    conn?.disconnect()
   }
 }
 
@@ -134,69 +146,92 @@ private suspend fun downloadApk(
   onProgress: (Int) -> Unit,
 ): File = withContext(Dispatchers.IO) {
   val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-  val file = File(dir, release.apkName)
-  // Already downloaded (e.g. the user just granted install permission):
+  val safeName = File(release.apkName).name
+  val file = File(dir, safeName)
+  val temp = File(dir, "$safeName.part")
+  // Already downloaded cleanly (e.g. the user just granted install permission):
   // reuse it instead of downloading the whole APK again.
   if (file.exists() && file.length() > 0 &&
-    (release.apkSize <= 0 || file.length() == release.apkSize)
+    release.apkSize > 0 && file.length() == release.apkSize
   ) {
     onProgress(100)
     return@withContext file
   }
-  val conn = URL(release.apkUrl).openConnection() as HttpURLConnection
-  conn.connectTimeout = 20_000
-  conn.readTimeout = 30_000
-  conn.instanceFollowRedirects = true
-  conn.setRequestProperty("User-Agent", "mpvKt/${BuildConfig.VERSION_NAME}")
-  if (conn.responseCode != HttpURLConnection.HTTP_OK) error("server returned ${conn.responseCode}")
-  val total = conn.contentLengthLong
-  conn.inputStream.use { input ->
-    file.outputStream().use { output ->
-      val buffer = ByteArray(64 * 1024)
-      var done = 0L
-      while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        output.write(buffer, 0, read)
-        done += read
-        if (total > 0) onProgress((done * 100 / total).toInt())
+  temp.delete()
+  var conn: HttpURLConnection? = null
+  try {
+    conn = URL(release.apkUrl).openConnection() as HttpURLConnection
+    conn.connectTimeout = 20_000
+    conn.readTimeout = 30_000
+    conn.instanceFollowRedirects = true
+    conn.setRequestProperty("User-Agent", "mpvKt/${BuildConfig.VERSION_NAME}")
+    if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+      runCatching { conn.errorStream?.close() }
+      error("server returned ${conn.responseCode}")
+    }
+    val total = conn.contentLengthLong
+    conn.inputStream.use { input ->
+      temp.outputStream().use { output ->
+        val buffer = ByteArray(64 * 1024)
+        var done = 0L
+        while (true) {
+          val read = input.read(buffer)
+          if (read < 0) break
+          output.write(buffer, 0, read)
+          done += read
+          if (total > 0) onProgress((done * 100 / total).toInt())
+        }
       }
     }
-  }
-  // A truncated download must never reach the installer as a corrupt APK.
-  val expected = if (release.apkSize > 0) release.apkSize else total
-  if (expected > 0 && file.length() != expected) {
+    val expected = if (release.apkSize > 0) release.apkSize else total
+    val actual = temp.length()
+    if (expected > 0 && actual != expected) {
+      temp.delete()
+      error("download incomplete ($actual of $expected bytes), try again")
+    }
     file.delete()
-    error("download incomplete (${file.length()} of $expected bytes), try again")
+    if (!temp.renameTo(file)) {
+      temp.copyTo(file, overwrite = true)
+      temp.delete()
+    }
+    file
+  } catch (t: Throwable) {
+    temp.delete()
+    throw t
+  } finally {
+    conn?.disconnect()
   }
-  file
 }
 
 private fun launchInstaller(context: Context, file: File): String? {
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-    !context.packageManager.canRequestPackageInstalls()
-  ) {
-    context.startActivity(
-      Intent(
-        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-        Uri.parse("package:${context.packageName}"),
-      ),
+  return try {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      !context.packageManager.canRequestPackageInstalls()
+    ) {
+      context.startActivity(
+        Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${context.packageName}"),
+        ),
+      )
+      return "Allow installing apps from mpvKt, then tap Install again."
+    }
+    val uri = FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.provider",
+      file,
     )
-    return "Allow installing apps from mpvKt, then tap Install again."
+    context.startActivity(
+      Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      },
+    )
+    null
+  } catch (e: Exception) {
+    "Could not open installer: ${e.message ?: e.javaClass.simpleName}"
   }
-  val uri = FileProvider.getUriForFile(
-    context,
-    "${context.packageName}.provider",
-    file,
-  )
-  context.startActivity(
-    Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(uri, "application/vnd.android.package-archive")
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    },
-  )
-  return null
 }
 
 @Composable
@@ -210,7 +245,7 @@ internal fun AppUpdateDialog(release: AppRelease, onDismiss: () -> Unit) {
     onDismissRequest = { if (!downloading) onDismiss() },
     title = { Text("Update available: v${release.version}") },
     text = {
-      Column {
+      Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
         Text(
           release.notes.ifBlank { "A new version of mpvKt is available." },
           modifier = Modifier
@@ -219,9 +254,12 @@ internal fun AppUpdateDialog(release: AppRelease, onDismiss: () -> Unit) {
         )
         if (downloading) {
           Text("Downloading ${release.apkName}… $progress%")
-          LinearProgressIndicator(progress = { progress / 100f })
+          LinearProgressIndicator(
+            progress = { progress / 100f },
+            modifier = Modifier.fillMaxWidth(),
+          )
         }
-        error?.let { Text(it) }
+        error?.let { Text(it, color = androidx.compose.material3.MaterialTheme.colorScheme.error) }
       }
     },
     confirmButton = {
@@ -235,6 +273,8 @@ internal fun AppUpdateDialog(release: AppRelease, onDismiss: () -> Unit) {
               val file = downloadApk(context, release) { progress = it }
               error = launchInstaller(context, file)
               if (error == null) onDismiss()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+              throw ce
             } catch (t: Throwable) {
               error = "Download failed: ${t.message ?: t.javaClass.simpleName}"
             } finally {

@@ -30,11 +30,8 @@ class AudioSettings(
 
   val channels: StateFlow<AudioChannels> = preferences.audioChannels.stateIn(scope)
 
-  val pitchCorrection: StateFlow<Boolean> = combine(
-    preferences.audioPitchCorrection.changes(),
-    mpv.propFlow<Boolean>("audio-pitch-correction"),
-  ) { preferred, current -> preferred || current == true }
-    .stateIn(scope, SharingStarted.Eagerly, preferences.audioPitchCorrection.get())
+  val pitchCorrection: StateFlow<Boolean> = mpv.propFlow<Boolean>("audio-pitch-correction")
+    .mapState(scope, preferences.audioPitchCorrection::get) { it }
 
   val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
   private val _streamVolume = MutableStateFlow(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
@@ -44,9 +41,12 @@ class AudioSettings(
 
   fun changeVolumeBy(change: Int) {
     if (boostCap > 0 && streamVolume.value == maxVolume) {
-      if (mpvVolume.value == 100 && change < 0) setStreamVolume(streamVolume.value + change)
-      val boosted = (mpvVolume.value + change).coerceAtLeast(100)
-      if (boosted in 100..boostCap + 100) {
+      if (change < 0 && mpvVolume.value <= 100) {
+        setStreamVolume(streamVolume.value + change)
+        return
+      }
+      if (change > 0 || mpvVolume.value > 100) {
+        val boosted = (mpvVolume.value + change).coerceIn(100, boostCap + 100)
         setMpvVolume(boosted)
         return
       }
@@ -66,7 +66,7 @@ class AudioSettings(
 
   fun refreshStreamVolume() {
     _streamVolume.value = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).also {
-      if (it < maxVolume) setMpvVolume(100)
+      if (it < maxVolume && mpvVolume.value > 100) setMpvVolume(100)
     }
   }
 
@@ -84,13 +84,14 @@ class AudioSettings(
 
   fun setChannels(channels: AudioChannels) {
     preferences.audioChannels.set(channels)
-    // the two use different properties, clear the other one
+    // the two use different properties, clear the other one without wiping unrelated audio filters
     if (channels == AudioChannels.ReverseStereo) {
       mpv.prop(AudioChannels.AutoSafe.property, AudioChannels.AutoSafe.value)
+      mpv.command("af", "add", "@reverse_stereo:${AudioChannels.ReverseStereo.value}")
     } else {
-      mpv.prop(AudioChannels.ReverseStereo.property, "")
+      mpv.command("af", "remove", "@reverse_stereo")
+      mpv.prop(channels.property, channels.value)
     }
-    mpv.prop(channels.property, channels.value)
   }
 
   fun setPitchCorrection(enabled: Boolean) {

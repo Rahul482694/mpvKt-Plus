@@ -130,6 +130,9 @@ private fun QualityRow(label: String, selected: Boolean, onClick: () -> Unit) {
       label,
       fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Normal,
       fontStyle = if (selected) FontStyle.Italic else FontStyle.Normal,
+      maxLines = 2,
+      overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
     )
   }
 }

@@ -65,6 +65,7 @@ class VideoSettings(
   }
 
   fun resetDebanding() {
+    decoderPreferences.debanding.delete()
     mpv.prop("deband", "no")
     mpv.command("vf", "remove", "@deband")
     DebandSettings.entries.forEach { mpv.prop(it.mpvProperty, it.preference(decoderPreferences).deleteAndGet()) }

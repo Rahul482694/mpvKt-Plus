@@ -25,13 +25,13 @@ class MPVView(context: Context, private val service: MediaPlaybackService) :
   override fun surfaceDestroyed(holder: SurfaceHolder) = service.detachSurface()
 
   override fun onAttachedToWindow() {
-    super.onAttachedToWindow()
     holder.addCallback(this)
+    super.onAttachedToWindow()
   }
 
   override fun onDetachedFromWindow() {
-    holder.removeCallback(this)
     super.onDetachedFromWindow()
+    holder.removeCallback(this)
   }
 
   /**
@@ -40,7 +40,8 @@ class MPVView(context: Context, private val service: MediaPlaybackService) :
   fun getVideoOutAspect(): Double? {
     return mpv.getPropertyDouble("video-params/aspect")?.let {
       if (it < 0.001) return 0.0
-      if ((mpv.getPropertyInt("video-params/rotate") ?: 0) % 180 == 90) 1.0 / it else it
+      val rot = ((mpv.getPropertyInt("video-params/rotate") ?: 0) % 180 + 180) % 180
+      if (rot == 90) 1.0 / it else it
     }
   }
 
@@ -61,8 +62,8 @@ class MPVView(context: Context, private val service: MediaPlaybackService) :
       }
 
       val ch = event.unicodeChar
-      if (ch.and(KeyCharacterMap.COMBINING_ACCENT) != 0) {
-        return false // dead key
+      if (ch == 0 || ch.and(KeyCharacterMap.COMBINING_ACCENT) != 0) {
+        return false // dead or unmapped key
       }
       mapped = ch.toChar().toString()
     }

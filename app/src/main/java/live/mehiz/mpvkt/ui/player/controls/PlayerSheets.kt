@@ -142,7 +142,10 @@ fun PlayerSheets(
     }
 
     Sheets.Chapters -> {
-      if (chapter == null) return
+      if (chapter == null) {
+        onDismissRequest()
+        return
+      }
       ChaptersSheet(
         chapters,
         currentChapter = chapter,

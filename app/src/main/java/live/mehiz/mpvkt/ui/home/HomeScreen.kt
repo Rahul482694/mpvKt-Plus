@@ -133,18 +133,25 @@ object HomeScreen : Screen {
       }
     }
 
+    val fileManager = remember { App.graph.fileManager }
     val documentPicker = rememberLauncherForActivityResult(
       ActivityResultContracts.OpenDocument(),
     ) {
       if (it == null) return@rememberLauncherForActivityResult
+      runCatching {
+        context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
       playFile(it.toString(), context)
     }
-    val fileManager = FileManager(context)
     val directoryPicker = rememberLauncherForActivityResult(
       ActivityResultContracts.OpenDocumentTree(),
     ) {
       if (it == null) return@rememberLauncherForActivityResult
-      backstack.add(FilePickerScreen(fileManager.fromUri(it)!!.getFullPath()))
+      runCatching {
+        context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      val picked = fileManager.fromUri(it) ?: return@rememberLauncherForActivityResult
+      backstack.add(FilePickerScreen(picked.getFullPath()))
     }
 
     Scaffold(
@@ -202,17 +209,20 @@ object HomeScreen : Screen {
     if (showUrlDialog) {
       // If a link was copied, pre-fill it so he just taps Open.
       val clipboardText = remember {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboardLink(clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
-          ?.getItemAt(0)?.coerceToText(context)?.toString())
+        runCatching {
+          val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+          clipboardLink(clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(context)?.toString())
+        }.getOrNull()
       }
       val uri = rememberTextFieldState(initialText = clipboardText ?: "")
       // An empty box is neutral: only flag a protocol problem once something is typed.
       val urlText = uri.text.toString()
-      val isUrlValid = urlText.isBlank() || isURLValid(urlText)
+      val candidateUrl = firstLink(urlText) ?: urlText.trim()
+      val isUrlValid = urlText.isBlank() || isURLValid(candidateUrl)
       // picked automatically for known video sites until he taps one himself
       var chosenMode by remember { mutableStateOf<Boolean?>(null) }
-      val useYtDlp = chosenMode ?: needsYtDlp(firstLink(urlText) ?: urlText.trim())
+      val useYtDlp = chosenMode ?: needsYtDlp(candidateUrl)
       AlertDialog(
         onDismissRequest = { if (resolving) { resolver.cancel(); resolveJob?.cancel() } else showUrlDialog = false },
         title = { Text(stringResource(R.string.home_open_url)) },
@@ -220,6 +230,7 @@ object HomeScreen : Screen {
           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               state = uri,
+              modifier = Modifier.fillMaxWidth(),
               label = { Text(stringResource(R.string.home_url_input_label)) },
               supportingText = {
                 Text(
@@ -254,8 +265,8 @@ object HomeScreen : Screen {
             if (details != null && resolveError != null) {
               TextButton(
                 onClick = {
-                  val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                  clipboard.setPrimaryClip(android.content.ClipData.newPlainText("mpvKt error", details))
+                  val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                  clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("mpvKt error", details))
                 },
               ) { Text("Copy full error") }
             }
@@ -372,7 +383,7 @@ object HomeScreen : Screen {
     val uri = url.toUri()
     return uri.isHierarchical && !uri.isRelative &&
       !(uri.host.isNullOrBlank() && uri.path.isNullOrBlank()) &&
-      PROTOCOLS.contains(uri.scheme)
+      PROTOCOLS.contains(uri.scheme?.lowercase())
   }
 
   fun playFile(filepath: String, context: Context) {

@@ -45,22 +45,30 @@ internal object NetworkHistory {
   private const val PREFS = "network_history"
   private const val KEY = "links"
   private const val MAX = 50
+  private val lock = Any()
 
-  fun list(context: Context): List<SavedLink> {
+  fun list(context: Context): List<SavedLink> = synchronized(lock) {
+    readLocked(context)
+  }
+
+  private fun readLocked(context: Context): List<SavedLink> {
     val raw = prefs(context).getString(KEY, null) ?: return emptyList()
     return try {
       val array = JSONArray(raw)
-      (0 until array.length()).map { i ->
-        val o = array.getJSONObject(i)
-        SavedLink(
-          url = o.getString("url"),
-          title = o.optString("title").ifBlank { null },
-          lastOpened = o.optLong("lastOpened"),
-          positionSeconds = o.optInt("position"),
-          durationSeconds = o.optInt("duration"),
-          watched = o.optBoolean("watched"),
-          ytdlp = o.optBoolean("ytdlp"),
-        )
+      (0 until array.length()).mapNotNull { i ->
+        runCatching {
+          val o = array.getJSONObject(i)
+          val url = o.getString("url").takeIf { it.isNotBlank() } ?: return@runCatching null
+          SavedLink(
+            url = url,
+            title = o.optString("title").ifBlank { null },
+            lastOpened = o.optLong("lastOpened"),
+            positionSeconds = o.optInt("position"),
+            durationSeconds = o.optInt("duration"),
+            watched = o.optBoolean("watched"),
+            ytdlp = o.optBoolean("ytdlp"),
+          )
+        }.getOrNull()
       }.sortedByDescending { it.lastOpened }
     } catch (_: Exception) {
       emptyList()
@@ -69,8 +77,9 @@ internal object NetworkHistory {
 
   fun get(context: Context, url: String): SavedLink? = list(context).firstOrNull { it.url == url }
 
-  fun recordOpened(context: Context, url: String, title: String?, ytdlp: Boolean) {
-    val existing = get(context, url)
+  fun recordOpened(context: Context, url: String, title: String?, ytdlp: Boolean) = synchronized(lock) {
+    val current = readLocked(context)
+    val existing = current.firstOrNull { it.url == url }
     val entry = SavedLink(
       url = url,
       title = title ?: existing?.title,
@@ -80,25 +89,26 @@ internal object NetworkHistory {
       watched = existing?.watched ?: false,
       ytdlp = ytdlp,
     )
-    save(context, (listOf(entry) + list(context).filter { it.url != url }).take(MAX))
+    saveLocked(context, (listOf(entry) + current.filter { it.url != url }).take(MAX))
   }
 
-  fun updateProgress(context: Context, url: String, positionSeconds: Int, durationSeconds: Int) {
-    val existing = get(context, url) ?: return
+  fun updateProgress(context: Context, url: String, positionSeconds: Int, durationSeconds: Int) = synchronized(lock) {
+    val current = readLocked(context)
+    val existing = current.firstOrNull { it.url == url } ?: return@synchronized
     val finished = durationSeconds > 0 && positionSeconds >= durationSeconds - 1
     val entry = existing.copy(
       positionSeconds = if (finished) 0 else positionSeconds,
       durationSeconds = if (durationSeconds > 0) durationSeconds else existing.durationSeconds,
       watched = finished || existing.watched,
     )
-    save(context, list(context).map { if (it.url == url) entry else it })
+    saveLocked(context, current.map { if (it.url == url) entry else it })
   }
 
-  fun remove(context: Context, url: String) {
-    save(context, list(context).filter { it.url != url })
+  fun remove(context: Context, url: String) = synchronized(lock) {
+    saveLocked(context, readLocked(context).filter { it.url != url })
   }
 
-  private fun save(context: Context, links: List<SavedLink>) {
+  private fun saveLocked(context: Context, links: List<SavedLink>) {
     val array = JSONArray()
     links.forEach { link ->
       array.put(
@@ -171,11 +181,15 @@ private val PAGE_HOSTS = listOf(
 
 /** True for known video sites. Every other link goes straight to mpv, as in the original mpvKt. */
 internal fun needsYtDlp(url: String): Boolean {
-  val lower = url.lowercase()
+  val lower = url.trim().lowercase()
   if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
   if (isDirectMediaUrl(url)) return false
-  val host = lower.substringAfter("://").substringBefore('/').substringBefore('?')
-    .substringAfterLast('@').substringBefore(':')
+  val host = lower.substringAfter("://")
+    .substringBefore('/')
+    .substringBefore('?')
+    .substringBefore('#')
+    .substringAfterLast('@')
+    .substringBefore(':')
   return PAGE_HOSTS.any { host == it || host.endsWith(".$it") }
 }
 
@@ -187,7 +201,8 @@ internal fun firstLink(text: String?): String? =
 internal fun clipboardLink(text: String?): String? {
   val trimmed = text?.trim() ?: return null
   if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
-  return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else null
+  val lower = trimmed.lowercase()
+  return if (lower.startsWith("http://") || lower.startsWith("https://")) trimmed else null
 }
 
 private var ytdlpInitialised = false
@@ -213,6 +228,7 @@ private const val YTDLP_RETRY_UPDATE_MS = 6L * 60 * 60 * 1000
 
 // Updating replaces yt-dlp's files, so it must never overlap a resolve.
 private val ytdlpMutex = Mutex()
+private val resolveCacheLock = Any()
 
 internal fun cookiesFile(context: Context) = File(context.noBackupFilesDir, "ytdlp-cookies.txt")
 
@@ -279,8 +295,10 @@ private suspend fun updateIfStale(context: Context) {
 private fun updateNow(context: Context): YoutubeDL.UpdateStatus? {
   val status = YoutubeDL.getInstance()
     .updateYoutubeDL(context.applicationContext, ytDlpChannel(context))
-  context.getSharedPreferences(YTDLP_PREFS, Context.MODE_PRIVATE)
-    .edit().putLong(YTDLP_LAST_UPDATE, System.currentTimeMillis()).apply()
+  if (status == YoutubeDL.UpdateStatus.DONE || status == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE) {
+    context.getSharedPreferences(YTDLP_PREFS, Context.MODE_PRIVATE)
+      .edit().putLong(YTDLP_LAST_UPDATE, System.currentTimeMillis()).apply()
+  }
   Log.i("mpvKt", "yt-dlp update: $status")
   return status
 }
@@ -300,6 +318,7 @@ private fun scheduleYtDlpUpdate(context: Context) {
 // Re-opening a recent link is instant while its stream address is still valid.
 private const val RESOLVE_CACHE_KEY = "resolve_cache_v3"
 private const val RESOLVE_CACHE_TTL_MS = 4L * 60 * 60 * 1000
+private const val RESOLVE_CACHE_MAX_ENTRIES = 25
 
 private fun cacheKey(height: Int, url: String) = "$height|$url"
 
@@ -323,58 +342,71 @@ private fun writeCache(context: Context, all: JSONObject) {
     .edit().putString(RESOLVE_CACHE_KEY, all.toString()).apply()
 }
 
-private fun cachedStream(context: Context, url: String, height: Int): ResolvedStream? = try {
-  val entry = readCache(context).optJSONObject(cacheKey(height, url))
-  if (entry == null || System.currentTimeMillis() >= entry.optLong("expires")) {
-    null
-  } else {
-    val headers = entry.optJSONObject("headers")?.let { h ->
-      h.keys().asSequence().associateWith { h.optString(it) }
-    } ?: emptyMap()
-    val subs = entry.optJSONArray("subs")?.let { a ->
-      (0 until a.length()).mapNotNull { i ->
-        // current form is an object; a bare string is a pre-1.1.10 entry
-        a.optJSONObject(i)?.let { o ->
-          o.optString("url").takeIf { it.isNotBlank() }?.let {
-            CaptionTrack(it, o.optString("title"), o.optString("lang"))
-          }
-        } ?: a.optString(i).takeIf { it.isNotBlank() }?.let { CaptionTrack(it, "", "") }
-      }
-    }
-    val audios = entry.optJSONArray("audios")?.let { a ->
-      (0 until a.length()).mapNotNull { i ->
-        a.optJSONObject(i)?.let { o ->
-          o.optString("url").takeIf { it.isNotBlank() }?.let {
-            CaptionTrack(it, o.optString("title"), o.optString("lang"))
+private fun cachedStream(context: Context, url: String, height: Int): ResolvedStream? = synchronized(resolveCacheLock) {
+  try {
+    val entry = readCache(context).optJSONObject(cacheKey(height, url))
+    if (entry == null || System.currentTimeMillis() >= entry.optLong("expires")) {
+      null
+    } else {
+      val headers = entry.optJSONObject("headers")?.let { h ->
+        h.keys().asSequence().associateWith { h.optString(it) }
+      } ?: emptyMap()
+      val subs = entry.optJSONArray("subs")?.let { a ->
+        (0 until a.length()).mapNotNull { i ->
+          val obj = a.optJSONObject(i)
+          if (obj != null) {
+            obj.optString("url").takeIf { it.isNotBlank() }?.let {
+              CaptionTrack(it, obj.optString("title"), obj.optString("lang"))
+            }
+          } else {
+            a.optString(i).takeIf { it.isNotBlank() }?.let { CaptionTrack(it, "", "") }
           }
         }
       }
+      val audios = entry.optJSONArray("audios")?.let { a ->
+        (0 until a.length()).mapNotNull { i ->
+          a.optJSONObject(i)?.let { o ->
+            o.optString("url").takeIf { it.isNotBlank() }?.let {
+              CaptionTrack(it, o.optString("title"), o.optString("lang"))
+            }
+          }
+        }
+      }
+      ResolvedStream(
+        entry.getString("stream"),
+        entry.optString("title").ifBlank { null },
+        headers,
+        entry.optString("audio").ifBlank { null },
+        subs ?: emptyList(),
+        audios ?: emptyList(),
+        entry.optInt("height").takeIf { it > 0 },
+        entry.optJSONArray("heights")?.let { a -> (0 until a.length()).map { a.getInt(it) } }
+          ?: emptyList(),
+      )
     }
-    ResolvedStream(
-      entry.getString("stream"),
-      entry.optString("title").ifBlank { null },
-      headers,
-      entry.optString("audio").ifBlank { null },
-      subs ?: emptyList(),
-      audios ?: emptyList(),
-      entry.optInt("height").takeIf { it > 0 },
-      entry.optJSONArray("heights")?.let { a -> (0 until a.length()).map { a.getInt(it) } }
-        ?: emptyList(),
-    )
+  } catch (_: Exception) {
+    null
   }
-} catch (_: Exception) {
-  null
 }
 
-private fun cacheStream(context: Context, url: String, height: Int, resolved: ResolvedStream) {
+private fun cacheStream(context: Context, url: String, height: Int, resolved: ResolvedStream) = synchronized(resolveCacheLock) {
   try {
     val all = readCache(context)
     val now = System.currentTimeMillis()
     all.keys().asSequence().toList().forEach { key ->
       if (now >= (all.optJSONObject(key)?.optLong("expires") ?: 0L)) all.remove(key)
     }
+    val keyToPut = cacheKey(height, url)
+    all.remove(keyToPut)
+    val overflow = all.length() - (RESOLVE_CACHE_MAX_ENTRIES - 1)
+    if (overflow > 0) {
+      all.keys().asSequence().toList()
+        .sortedBy { all.optJSONObject(it)?.optLong("expires") ?: 0L }
+        .take(overflow)
+        .forEach { all.remove(it) }
+    }
     all.put(
-      cacheKey(height, url),
+      keyToPut,
       JSONObject()
         .put("expires", expiryOf(resolved.streamUrl, now))
         .put("stream", resolved.streamUrl)
@@ -417,7 +449,7 @@ private fun cacheStream(context: Context, url: String, height: Int, resolved: Re
 }
 
 /** Forget a link's stream address, e.g. after it failed to play. */
-internal fun forgetStream(context: Context, url: String) {
+internal fun forgetStream(context: Context, url: String) = synchronized(resolveCacheLock) {
   val all = readCache(context)
   all.keys().asSequence().toList()
     .filter { it.substringAfter('|') == url }
@@ -425,7 +457,9 @@ internal fun forgetStream(context: Context, url: String) {
   writeCache(context, all)
 }
 
-internal fun clearStreamCache(context: Context) = writeCache(context, JSONObject())
+internal fun clearStreamCache(context: Context) = synchronized(resolveCacheLock) {
+  writeCache(context, JSONObject())
+}
 
 /** Warm up on app start: unpack Python once and update yt-dlp if it is old. */
 internal fun prewarmYtDlp(context: Context) = scheduleYtDlpUpdate(context)
@@ -453,9 +487,11 @@ internal suspend fun ytDlpUpdateNow(context: Context): String {
   ensureYtDlp(context)
   val channel = ytDlpChannel(context)
   val channelName = if (channel == YoutubeDL.UpdateChannel.STABLE) "stable" else "nightly"
-  val status = ytdlpMutex.withLock { updateNow(context) }
-  clearStreamCache(context)
-  val version = ytDlpVersion(context)
+  val (status, version) = ytdlpMutex.withLock {
+    val st = updateNow(context)
+    clearStreamCache(context)
+    st to ytDlpVersion(context)
+  }
   return when (status) {
     YoutubeDL.UpdateStatus.DONE ->
       "Updated to ${version ?: "latest"} (${channelName})"
@@ -535,7 +571,12 @@ internal class YtDlpResolver {
   private suspend fun resolveNative(url: String, maxHeight: Int): Result<ResolvedStream> {
     // Its own scope, so that cancel and the timeout do not wait for a slow socket.
     val job = CoroutineScope(Dispatchers.IO).async { runCatching { YouTubeExtractor.resolve(url, maxHeight) } }
-    return withTimeoutOrNull(NATIVE_TIMEOUT_MS) { job.await() } ?: Result.failure(ResolveTimeoutException())
+    return try {
+      withTimeoutOrNull(NATIVE_TIMEOUT_MS) { job.await() }
+        ?: Result.failure(ResolveTimeoutException())
+    } finally {
+      if (!job.isCompleted) job.cancel()
+    }
   }
 
   private suspend fun ytdlpAttempt(
@@ -567,12 +608,15 @@ internal class YtDlpResolver {
       withTimeoutOrNull(YTDLP_TIMEOUT_MS) { job.await() }
         ?: Result.failure(ResolveTimeoutException())
     } finally {
-      // Timed out or cancelled. Repeat in case the process had not started yet.
+      // Timed out or cancelled. Repeat in case the process had not started yet, bounded so mutex cannot deadlock.
       withContext(NonCancellable) {
-        while (!job.isCompleted) {
+        var attempts = 0
+        while (!job.isCompleted && attempts < 25) {
           destroy(id)
           delay(200)
+          attempts++
         }
+        if (!job.isCompleted) job.cancel()
       }
       if (processId == id) processId = null
     }
@@ -599,7 +643,9 @@ internal class YtDlpResolver {
   }
 
   private fun parseResolved(json: String): ResolvedStream {
-    var info = JSONObject(json.trim().lines().last { it.trim().startsWith("{") })
+    val jsonLine = json.trim().lines().lastOrNull { it.trim().startsWith("{") }
+      ?: throw IllegalStateException("yt-dlp returned no metadata")
+    var info = JSONObject(jsonLine)
     // Posts with several videos (X, Instagram) come back as a list: play the first video.
     info.optJSONArray("entries")?.let { entries ->
       info = (0 until entries.length()).mapNotNull { entries.optJSONObject(it) }
@@ -697,11 +743,17 @@ internal class YtDlpResolver {
         else -> "dubbed"
       }
     }
+    val chosenUrl = chosen?.optString("url")
     val byLanguage = audioOnly
       .filter { languageOf(it).isNotEmpty() }
       .groupBy { languageOf(it) to kindOf(it) }
       .values
-      .map { group -> group.maxByOrNull { it.optDouble("abr") }!! }
+      .map { group ->
+        group.maxByOrNull { format ->
+          val abr = format.optDouble("abr")
+          if (abr.isNaN()) -1.0 else abr
+        }!!
+      }
     if (byLanguage.size <= 1) return emptyList()
     val tracks = byLanguage.map { format ->
       val language = languageOf(format)
@@ -713,9 +765,10 @@ internal class YtDlpResolver {
         "auto-dubbed" -> " (auto-dubbed)"
         else -> ""
       }
-      CaptionTrack(format.optString("url"), name + suffix, language) to isOriginal(format)
+      val isPrimary = isOriginal(format) || (chosenUrl != null && format.optString("url") == chosenUrl)
+      CaptionTrack(format.optString("url"), name + suffix, language) to isPrimary
     }
-    // Original first (it is what starts playing), then the rest by name.
+    // Original/chosen first (it is what starts playing), then the rest by name.
     return tracks.sortedWith(
       compareByDescending<Pair<CaptionTrack, Boolean>> { it.second }
         .thenBy { it.first.title },
@@ -755,13 +808,14 @@ internal class YtDlpResolver {
     if (automatic != null) {
       val originalKey = automatic.keys().asSequence().firstOrNull { it.endsWith("-orig") }
       val originalLanguage = originalKey?.removeSuffix("-orig")
-      if (originalLanguage != null && result.none { it.language == originalLanguage }) {
+      val originalBase = originalLanguage?.substringBefore('-')
+      if (originalLanguage != null && result.none { it.language == originalLanguage || it.language == originalBase }) {
         pick(automatic, originalKey, " (auto-generated)")?.let {
-          result.add(it.copy(language = originalLanguage))
+          result.add(it.copy(language = originalBase ?: originalLanguage))
         }
       }
       wanted.forEach { language ->
-        if (language != originalLanguage && result.none { it.language == language }) {
+        if (language != originalLanguage && language != originalBase && result.none { it.language == language }) {
           pick(automatic, language, " (auto-translated)")?.let(result::add)
         }
       }
@@ -827,7 +881,9 @@ internal fun playerIntent(
       resolved.availableHeights.toIntArray(),
     )
   }
-  if (resumeSeconds > 0) intent.putExtra("position", resumeSeconds * 1000)
+  if (resumeSeconds > 0) {
+    intent.putExtra("position", (resumeSeconds.toLong() * 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+  }
   if (resolved.headers.isNotEmpty()) {
     // Flat [name, value, name, value, ...] array.
     intent.putExtra("headers", resolved.headers.flatMap { listOf(it.key, it.value) }.toTypedArray())

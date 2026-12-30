@@ -684,11 +684,13 @@ private fun PlayerSheetsHost(
         // keeping the service, position and saved track choices.
         context.startActivity(intent)
         onOpenSheet(Sheets.None)
-      } catch (t: Throwable) {
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
+      } catch (e: Exception) {
         android.widget.Toast.makeText(
           context,
           "Quality switch failed, keeping current stream: " +
-            (t.message ?: t.javaClass.simpleName),
+            (e.message ?: e.javaClass.simpleName),
           android.widget.Toast.LENGTH_LONG,
         ).show()
       } finally {

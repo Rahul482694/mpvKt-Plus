@@ -61,9 +61,13 @@ class WyzieClient(private val json: Json) {
     val trimmed = query.trim()
     if (trimmed.isBlank()) throw SubtitleException("Type a title to search for.")
     val encoded = urlEncode(trimmed)
-    val movies = runCatching { catalog("movie", encoded) }.getOrDefault(emptyList())
-    val series = runCatching { catalog("series", encoded) }.getOrDefault(emptyList())
-    (movies + series).distinctBy { it.imdbId }
+    val movieResult = runCatching { catalog("movie", encoded) }
+    val seriesResult = runCatching { catalog("series", encoded) }
+    if (movieResult.isFailure && seriesResult.isFailure) {
+      val err = movieResult.exceptionOrNull() ?: seriesResult.exceptionOrNull()
+      throw (err as? SubtitleException ?: SubtitleException(err?.message ?: "Title search failed."))
+    }
+    (movieResult.getOrDefault(emptyList()) + seriesResult.getOrDefault(emptyList())).distinctBy { it.imdbId }
   }
 
   suspend fun search(

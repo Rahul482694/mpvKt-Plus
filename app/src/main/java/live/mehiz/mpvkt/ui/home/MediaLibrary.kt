@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -165,7 +167,28 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
   var deleteItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
   var renameItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
   var renameText by remember { mutableStateOf("") }
-  var pendingRename by remember { mutableStateOf<Pair<MediaLibraryItem, String>?>(null) }
+  var pendingRenameUri by rememberSaveable { mutableStateOf<String?>(null) }
+  var pendingRenameOldName by rememberSaveable { mutableStateOf<String?>(null) }
+  var pendingRenamePath by rememberSaveable { mutableStateOf<String?>(null) }
+  var pendingRenamePathReal by rememberSaveable { mutableStateOf(false) }
+  var pendingRenameNewName by rememberSaveable { mutableStateOf<String?>(null) }
+  fun setPendingRename(item: MediaLibraryItem?, newName: String?) {
+    pendingRenameUri = item?.uri?.toString()
+    pendingRenameOldName = item?.name
+    pendingRenamePath = item?.filePath
+    pendingRenamePathReal = item?.pathIsReal ?: false
+    pendingRenameNewName = newName
+  }
+  fun pendingRenamePair(): Pair<MediaLibraryItem, String>? {
+    val uri = pendingRenameUri ?: return null
+    val newName = pendingRenameNewName ?: return null
+    val item = MediaLibraryItem(
+      uri = Uri.parse(uri), name = pendingRenameOldName ?: "", size = 0L,
+      dateModified = 0, duration = null, isVideo = true,
+      filePath = pendingRenamePath, pathIsReal = pendingRenamePathReal,
+    )
+    return item to newName
+  }
   // Pending consent delete, saveable so rotation/process death on the
   // consent dialog cannot lose it: on Android 10 consent only grants
   // permission, and with the item lost the granted delete never ran.
@@ -256,9 +279,9 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       if (gone) {
         withContext(Dispatchers.IO) {
           App.graph.playbackStateRepository.deleteByTitle(item.name)
-          // Clear any saved link pointing at this file too.
+          // Clear any saved link pointing at this exact file URI.
           NetworkHistory.list(context)
-            .filter { it.url == item.uri.toString() || it.title == item.name }
+            .filter { it.url == item.uri.toString() }
             .forEach { NetworkHistory.remove(context, it.url) }
         }
         toast("Permanently deleted, ${item.size.asHumanReadableByteCountBin()} freed")
@@ -267,9 +290,9 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       ) {
         // Row deleted, real file remains: say so distinctly instead of
         // a generic failure, and log the stage that left it behind.
-        toast("Library entry deleted but the file is still in storage. $diag")
+        toast("Library entry removed, but the file is still in storage.")
       } else {
-        toast("Not deleted: file is still in storage. $diag")
+        toast("Not deleted: file is still in storage.")
       }
       refreshKey++
     }
@@ -297,6 +320,13 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
   }
 
+  fun hasWritePermission(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ||
+      ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.WRITE_EXTERNAL_STORAGE,
+      ) == PackageManager.PERMISSION_GRANTED
+
   // Broad access granted once, like VLC: after this, Delete needs only
   // the app's own confirmation and no per-file Android dialog.
   fun hasBroadAccess(): Boolean = when {
@@ -307,12 +337,11 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       Environment.isExternalStorageManager() ||
         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
           MediaStore.canManageMedia(context))
-    // Android 10: WRITE_EXTERNAL_STORAGE does NOT bypass the per-file
-    // consent dialog for other apps' media under scoped storage (and
-    // asking for it first only adds a second dialog), so it never
-    // counts as broad access here.
+    // Android 10: with requestLegacyExternalStorage=true + WRITE_EXTERNAL_STORAGE,
+    // primary-storage files can be deleted directly; SD card or ROMs enforcing
+    // scoped storage still fall back to RecoverableSecurityException consent.
     Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> false
-    else -> true
+    else -> hasWritePermission()
   }
 
   // True when Android will show its own consent dialog for this file, so
@@ -325,13 +354,17 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
   }
 
   /**
-   * Deletes the MediaStore row, then the real file if it remains.
-   * RecoverableSecurityException is NOT swallowed: it carries Android
-   * 10's consent intent, and hiding it (the v1.1.9 bug) meant the row
-   * could be deleted while the file stayed, orphaning it with no way
-   * to ask consent afterwards.
+   * Deletes the real file and MediaStore row safely across Android 7-16.
+   * On API <= 29, if the real file still exists and File.delete() fails,
+   * we do NOT delete the MediaStore row unless [allowRowDeleteIfFileRemains]
+   * is true (post-consent scoped-storage unlink where MediaProvider deletes
+   * the backing file itself), preventing ghost files disappearing from the list.
    */
-  fun deleteFileAndRow(item: MediaLibraryItem, stage: String): String {
+  fun deleteFileAndRow(
+    item: MediaLibraryItem,
+    stage: String,
+    allowRowDeleteIfFileRemains: Boolean = false,
+  ): String {
     val file = realFile(item)
     val fileBefore = file?.exists()
     var rows = -1
@@ -348,28 +381,40 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       }
     }
     fun deleteRow() {
-      try {
-        rows = context.contentResolver.delete(normalizedUri(item), null, null)
-      } catch (e: RecoverableSecurityException) {
-        deleteLog(stage, item, "rows=$rows fileBefore=$fileBefore fileDeleted=$fileDeleted rse")
-        throw e
-      } catch (e: Exception) {
-        error = (error + " row:${e.javaClass.simpleName}:${e.message}").trim()
+      var lastException: Exception? = null
+      for (uri in listOf(normalizedUri(item), item.uri).distinct()) {
+        try {
+          val deleted = context.contentResolver.delete(uri, null, null)
+          if (rows < 0) rows = deleted else rows += deleted
+          if (deleted > 0) break
+        } catch (e: Exception) {
+          if (e is RecoverableSecurityException || e.javaClass.name.endsWith("RecoverableSecurityException")) {
+            deleteLog(stage, item, "rows=$rows fileBefore=$fileBefore fileDeleted=$fileDeleted rse")
+            throw e
+          }
+          lastException = e
+        }
+      }
+      if (rows <= 0 && lastException != null) {
+        error = (error + " row:${lastException.javaClass.simpleName}:${lastException.message}").trim()
       }
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
       Environment.isExternalStorageManager()
     ) {
-      // All-files access granted (VLC's model): MediaStore row first,
-      // then the real file if it remains, then verify the actual file.
       deleteRow()
       deleteRealFile()
     } else {
-      // Otherwise real file first while we still know where it is:
-      // deleting the row first can orphan the file with no consent
-      // route left to reach it (the Android 10 failure mode).
       deleteRealFile()
-      deleteRow()
+      val fileStillExists = file != null && file.exists()
+      if (!fileStillExists || allowRowDeleteIfFileRemains) {
+        deleteRow()
+      }
+      if (file != null && !file.exists()) {
+        android.media.MediaScannerConnection.scanFile(
+          context, arrayOf(file.absolutePath), null, null,
+        )
+      }
     }
     val diag = "stage=$stage rows=$rows fileBefore=$fileBefore " +
       "fileDeleted=$fileDeleted fileAfter=${file?.exists()}" +
@@ -454,12 +499,13 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
           // re-delete or File.delete a possibly stale/fabricated path.
           afterDelete(item, "stage=system-delete result=ok")
         } else {
-          // Android 10 consent only GRANTS permission; it deletes
-          // nothing. Finish here: real file + row, then verify.
+          // Android 10 consent grants permission for this URI. Try real
+          // file first, then allow MediaStore row delete so MediaProvider
+          // can unlink the backing file under scoped storage.
           scope.launch {
             val diag = withContext(Dispatchers.IO) {
               try {
-                deleteFileAndRow(item, "post-consent")
+                deleteFileAndRow(item, "post-consent", allowRowDeleteIfFileRemains = true)
               } catch (e: Exception) {
                 "stage=post-consent error=${e.javaClass.simpleName}:${e.message}"
               }
@@ -493,32 +539,35 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
   }
 
-  // Android 10 raw-file cleanup needs WRITE_EXTERNAL_STORAGE (declared
-  // maxSdk 29 but previously never requested): without it the row can
-  // go while File.delete silently fails and the file stays orphaned.
-  var writePendingUri by rememberSaveable { mutableStateOf<String?>(null) }
   var startQDelete: (MediaLibraryItem) -> Unit = {}
   val writePermissionLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.RequestPermission(),
   ) { granted ->
     val item = pendingDeleteItem()
+    setPendingDelete(null)
     deleteLog("write-permission", item, "granted=$granted")
-    writePendingUri = null
-    // Proceed either way: consent may still delete via MediaStore, and
-    // the diagnostic toast/log will name the stage if it cannot.
-    if (item != null) startQDelete(item)
+    if (item == null) return@rememberLauncherForActivityResult
+    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+      startQDelete(item)
+    } else if (granted) {
+      doDelete(item)
+    } else {
+      toast("Storage permission needed to delete files")
+      refreshKey++
+    }
   }
   val writeLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.StartIntentSenderForResult(),
   ) { result ->
-    val pending = pendingRename
-    pendingRename = null
+    val pending = pendingRenamePair()
+    setPendingRename(null, null)
     if (result.resultCode == android.app.Activity.RESULT_OK && pending != null) {
       scope.launch {
-        val ok = withContext(Dispatchers.IO) {
-          renameFile(context, pending.first, pending.second)
+        val resolved = resolvedRenameName(pending.first, pending.second)
+        val ok = resolved != null && withContext(Dispatchers.IO) {
+          renameFile(context, pending.first, resolved, allowMediaStoreFallback = true)
         }
-        if (ok) migratePlaybackState(pending.first.name, pending.second)
+        if (ok && resolved != null) migratePlaybackState(pending.first.name, resolved)
         toast(if (ok) "Renamed" else "Rename failed")
         refreshKey++
       }
@@ -550,24 +599,36 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
   }
 
   startQDelete = { item ->
-    // Android 10: the only way to get the consent intent is to attempt
-    // the MediaStore delete and catch RecoverableSecurityException.
-    // Attempt ONLY that (never File.delete first): on denial nothing
-    // has changed; on Allow the callback deletes file + row.
+    // Android 10: with requestLegacyExternalStorage=true + WRITE_EXTERNAL_STORAGE,
+    // File.delete() can remove primary-storage files cleanly without leaving
+    // orphaned rows. If File.delete() fails (e.g. SD card or scoped storage),
+    // ask MediaStore for RecoverableSecurityException consent instead of
+    // deleting the row blindly.
     scope.launch {
       var sender: android.content.IntentSender? = null
       var diag = ""
-      withContext(Dispatchers.IO) {
+      val gone = withContext(Dispatchers.IO) {
+        val file = realFile(item)
+        if (file != null && file.exists()) {
+          val deleted = try {
+            file.delete()
+          } catch (e: Exception) {
+            diag = "stage=legacy-q-file error=${e.javaClass.simpleName}:${e.message}"
+            false
+          }
+          if (deleted && !file.exists()) {
+            diag = deleteFileAndRow(item, "legacy-q-cleanup")
+            return@withContext isGone(item)
+          }
+        }
         try {
           val rows = context.contentResolver.delete(normalizedUri(item), null, null)
-          diag = "stage=consent-attempt rows=$rows fileExists=${realFile(item)?.exists()}"
+          diag = "stage=consent-attempt rows=$rows fileExists=${file?.exists()}"
           deleteLog("consent-attempt", item, diag)
-          if (rows > 0) {
-            // Deleted without consent (own file): clean the real file.
-            diag += " " + deleteFileAndRow(item, "no-consent-cleanup")
+          if (rows > 0 && file?.exists() == true) {
+            // Row disappeared while file stayed: try raw-file cleanup once more.
+            diag += " " + deleteFileAndRow(item, "post-row-cleanup")
           }
-          // rows == 0 with the file/row still present is a failure,
-          // NOT "no consent needed": afterDelete reports it as such.
         } catch (e: Exception) {
           sender = consentSenderFrom(e, item)
           if (sender != null) {
@@ -580,17 +641,30 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
             deleteLog("consent-attempt", item, diag)
           }
         }
+        isGone(item)
       }
-      if (sender != null) {
-        launchConsent(item, sender!!, "consent-attempt")
-      } else {
-        afterDelete(item, diag)
+      when {
+        gone -> {
+          setPendingDelete(null)
+          afterDelete(item, diag)
+        }
+        sender != null -> launchConsent(item, sender!!, "consent-attempt")
+        else -> {
+          setPendingDelete(null)
+          afterDelete(item, diag)
+        }
       }
     }
   }
 
   doDelete = delete@{ item ->
     deleteLog("start", item, "sdk=${Build.VERSION.SDK_INT}")
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasWritePermission()) {
+      deleteLog("write-permission", item, "requesting (API < 29)")
+      setPendingDelete(item)
+      writePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+      return@delete
+    }
     if (needsSystemConsent(item)) {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         if (!launchSystemDelete(item)) {
@@ -598,28 +672,19 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         }
         return@delete
       }
-      // Android 10: get WRITE first so post-consent raw-file cleanup
-      // can actually remove the file, then the consent attempt.
-      if (ContextCompat.checkSelfPermission(
-          context, Manifest.permission.WRITE_EXTERNAL_STORAGE,
-        ) != PackageManager.PERMISSION_GRANTED
-      ) {
-        // v1.1.11 log had no write-permission stage at all: permission
-        // was already granted, so this branch never ran and nothing
-        // logged it. Log both paths from now on.
-        deleteLog("write-permission", item, "requesting")
+      // Android 10: get WRITE first so File.delete() works on legacy storage.
+      if (!hasWritePermission()) {
+        deleteLog("write-permission", item, "requesting (API 29)")
         setPendingDelete(item)
-        writePendingUri = item.uri.toString()
         writePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
       } else {
-        deleteLog("write-permission", item, "already granted")
+        deleteLog("write-permission", item, "already granted (API 29)")
         startQDelete(item)
       }
       return@delete
     }
-    // No system consent will appear (own file, broad access, or old
-    // Android): the app dialog was the single confirmation. Delete,
-    // and if Android still refuses, fall back to its consent dialog.
+    // No system consent will appear (own file, broad access, or API < 29):
+    // the app dialog was the single confirmation.
     scope.launch {
       var sender: android.content.IntentSender? = null
       var diag = ""
@@ -644,7 +709,12 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
   }
 
-  fun doRename(item: MediaLibraryItem, newName: String) {
+  fun doRename(item: MediaLibraryItem, rawNewName: String) {
+    val newName = resolvedRenameName(item, rawNewName)
+    if (newName == null) {
+      toast("Invalid name")
+      return
+    }
     scope.launch {
       val ok = withContext(Dispatchers.IO) { renameFile(context, item, newName) }
       if (ok) {
@@ -652,29 +722,56 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         toast("Renamed")
         refreshKey++
       } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        pendingRename = item to newName
-        val sender = MediaStore.createWriteRequest(
-          context.contentResolver, listOf(item.uri),
-        ).intentSender
-        writeLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        var launched = false
+        for (uri in listOf(normalizedUri(item), item.uri).distinct()) {
+          try {
+            val sender = MediaStore.createWriteRequest(
+              context.contentResolver, listOf(uri),
+            ).intentSender
+            setPendingRename(item, newName)
+            writeLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            launched = true
+            break
+          } catch (_: Exception) {
+          }
+        }
+        if (!launched) {
+          toast("Rename failed")
+          refreshKey++
+        }
       } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-        val sender = withContext(Dispatchers.IO) {
+        var sender: android.content.IntentSender? = null
+        val updated = withContext(Dispatchers.IO) {
           try {
             val values = ContentValues().apply {
               put(MediaStore.MediaColumns.DISPLAY_NAME, newName)
             }
-            context.contentResolver.update(item.uri, values, null, null)
-            null
+            context.contentResolver.update(normalizedUri(item), values, null, null) > 0
           } catch (e: Exception) {
-            consentSenderFrom(e, item)
+            sender = consentSenderFrom(e, item)
+            false
           }
         }
-        if (sender != null) {
-          pendingRename = item to newName
-          writeLauncher.launch(IntentSenderRequest.Builder(sender).build())
-        } else {
-          toast("Rename failed")
-          refreshKey++
+        when {
+          updated -> {
+            migratePlaybackState(item.name, newName)
+            toast("Renamed")
+            refreshKey++
+          }
+          sender != null -> {
+            setPendingRename(item, newName)
+            try {
+              writeLauncher.launch(IntentSenderRequest.Builder(sender!!).build())
+            } catch (_: Exception) {
+              setPendingRename(null, null)
+              toast("Rename failed")
+              refreshKey++
+            }
+          }
+          else -> {
+            toast("Rename failed")
+            refreshKey++
+          }
         }
       } else {
         toast("Rename failed")
@@ -720,7 +817,9 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       state = MediaLibraryState.NoPermission
       return@LaunchedEffect
     }
-    state = MediaLibraryState.Loading
+    if (state !is MediaLibraryState.Loaded) {
+      state = MediaLibraryState.Loading
+    }
     state = try {
       val items = withContext(Dispatchers.IO) { queryMediaLibrary(context) }
       loadPositions()
@@ -861,7 +960,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       onDismissRequest = { menuItem = null },
       title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
       text = {
-        Column {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
           MenuOption("Play") {
             menuItem = null
             HomeScreen.playFile(item.uri.toString(), context)
@@ -896,12 +995,6 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
           }
           MenuOption("Delete") {
             menuItem = null
-            // One confirmation only: when Android will show its own
-            // consent dialog, go straight there; otherwise the app's
-            // dialog below is the only one.
-            // Android 10 own/writable files delete with no system
-            // dialog, so the app dialog must be their confirmation;
-            // other files go straight to Android's Allow (one dialog).
             val writableOwn = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
               item.pathIsReal && item.filePath?.let { File(it).canWrite() } == true &&
               ContextCompat.checkSelfPermission(
@@ -916,9 +1009,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             !Environment.isExternalStorageManager()
           ) {
-            // Optional, like VLC: one switch in Android Settings, then
-            // Delete/Rename stop asking per file. Never forced.
-            MenuOption("Allow all-files access (optional, like VLC)") {
+            MenuOption("Allow all-files access (optional)") {
               menuItem = null
               try {
                 context.startActivity(
@@ -937,7 +1028,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       },
       confirmButton = {},
       dismissButton = {
-        TextButton(onClick = { menuItem = null }) { Text("Cancel") }
+        TextButton(onClick = { menuItem = null }) { Text(stringResource(R.string.generic_cancel)) }
       },
     )
   }
@@ -959,10 +1050,11 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
             item.duration?.takeIf { it > 0 }?.let { "Duration: ${formatDuration(it)}" },
             item.mimeType?.let { "Format: $it" },
           ).joinToString("\n"),
+          modifier = Modifier.verticalScroll(rememberScrollState()),
         )
       },
       confirmButton = {
-        TextButton(onClick = { infoItem = null }) { Text("OK") }
+        TextButton(onClick = { infoItem = null }) { Text(stringResource(R.string.generic_ok)) }
       },
     )
   }
@@ -981,7 +1073,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         TextButton(onClick = { deleteItem = null; doDelete(item) }) { Text("Delete") }
       },
       dismissButton = {
-        TextButton(onClick = { deleteItem = null }) { Text("Cancel") }
+        TextButton(onClick = { deleteItem = null }) { Text(stringResource(R.string.generic_cancel)) }
       },
     )
   }
@@ -993,21 +1085,25 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         OutlinedTextField(
           value = renameText,
           onValueChange = { renameText = it },
+          label = { Text("File name") },
           singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
         )
       },
       confirmButton = {
         TextButton(
+          enabled = renameText.isNotBlank() && renameText.trim() != item.name,
           onClick = {
             renameItem = null
-            if (renameText.isNotBlank() && renameText != item.name) {
-              doRename(item, renameText.trim())
+            val trimmed = renameText.trim()
+            if (trimmed.isNotBlank() && trimmed != item.name) {
+              doRename(item, trimmed)
             }
           },
         ) { Text("Rename") }
       },
       dismissButton = {
-        TextButton(onClick = { renameItem = null }) { Text("Cancel") }
+        TextButton(onClick = { renameItem = null }) { Text(stringResource(R.string.generic_cancel)) }
       },
     )
   }
@@ -1048,54 +1144,79 @@ private fun MenuOption(text: String, onClick: () -> Unit) {
   )
 }
 
-/**
- * Renames the real file when its path is known and verifies the new file
- * exists and the old one is gone; only then updates MediaStore. Falls
- * back to a MediaStore display-name update (verified by reading it back)
- * when the path is unknown or not writable yet (consent flow retries).
- */
-private fun renameFile(context: Context, item: MediaLibraryItem, rawNewName: String): Boolean {
+private fun resolvedRenameName(item: MediaLibraryItem, rawNewName: String): String? {
   val cleaned = rawNewName.trim().replace("/", "_").replace("\\", "_")
-  if (cleaned.isBlank()) return false
+  if (cleaned.isBlank()) return null
   val oldExt = item.name.substringAfterLast('.', "")
-  val newName = if (cleaned.contains('.') || oldExt.isBlank()) cleaned else "$cleaned.$oldExt"
-  val oldFile = item.filePath?.let { File(it) }
+  return if (oldExt.isBlank() || cleaned.endsWith(".$oldExt", ignoreCase = true)) {
+    cleaned
+  } else {
+    "$cleaned.$oldExt"
+  }
+}
+
+/**
+ * Renames the real file when its path is verified real and writable, then
+ * updates MediaStore (and removes the old path from the index). Falls back
+ * to a MediaStore display-name update when the path is unknown or when
+ * [allowMediaStoreFallback] is true (after Android 10+/11+ consent).
+ */
+private fun renameFile(
+  context: Context,
+  item: MediaLibraryItem,
+  rawNewName: String,
+  allowMediaStoreFallback: Boolean = false,
+): Boolean {
+  val newName = resolvedRenameName(item, rawNewName) ?: return false
+  val oldFile = if (item.pathIsReal) item.filePath?.let { File(it) } else null
   if (oldFile != null && oldFile.exists()) {
     val newFile = File(oldFile.parentFile, newName)
-    if (newFile.exists() && newFile.absolutePath != oldFile.absolutePath) return false
+    val samePathCaseInsensitive = newFile.absolutePath.equals(oldFile.absolutePath, ignoreCase = true)
+    if (newFile.exists() && !samePathCaseInsensitive) return false
     val renamed = try {
-      oldFile.renameTo(newFile)
+      if (samePathCaseInsensitive && newFile.absolutePath != oldFile.absolutePath) {
+        val temp = File(oldFile.parentFile, ".rename_tmp_${System.nanoTime()}_${oldFile.name}")
+        oldFile.renameTo(temp) && temp.renameTo(newFile)
+      } else {
+        oldFile.renameTo(newFile)
+      }
     } catch (_: Exception) {
       false
     }
-    if (renamed && newFile.exists() && !oldFile.exists()) {
-      // Point MediaStore at the renamed file and rescan it.
+    if (renamed && newFile.exists() && (samePathCaseInsensitive || !oldFile.exists())) {
+      var updated = 0
       try {
         val values = ContentValues().apply {
           put(MediaStore.MediaColumns.DISPLAY_NAME, newName)
         }
-        context.contentResolver.update(item.uri, values, null, null)
+        updated = context.contentResolver.update(item.uri, values, null, null)
       } catch (_: Exception) {
       }
-      android.media.MediaScannerConnection.scanFile(
-        context, arrayOf(newFile.absolutePath), null, null,
-      )
+      val pathsToScan = if (updated > 0 || samePathCaseInsensitive) {
+        arrayOf(newFile.absolutePath)
+      } else {
+        arrayOf(oldFile.absolutePath, newFile.absolutePath)
+      }
+      android.media.MediaScannerConnection.scanFile(context, pathsToScan, null, null)
       return true
     }
-    // Real rename failed (permission): let the consent flow retry, do
-    // not pretend a display-name-only change renamed the file.
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !allowMediaStoreFallback) return false
   }
   return try {
+    val id = item.uri.lastPathSegment?.toLongOrNull()
+    val targetUri = if (id != null && item.uri.pathSegments.contains("file")) {
+      ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+    } else {
+      item.uri
+    }
     val values = ContentValues().apply {
       put(MediaStore.MediaColumns.DISPLAY_NAME, newName)
     }
-    if (context.contentResolver.update(item.uri, values, null, null) <= 0) {
+    if (context.contentResolver.update(targetUri, values, null, null) <= 0) {
       false
     } else {
-      // Verify the name really changed before claiming success.
       context.contentResolver.query(
-        item.uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null,
+        targetUri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null,
       )?.use { cursor ->
         cursor.moveToFirst() && cursor.getString(0) == newName
       } ?: false

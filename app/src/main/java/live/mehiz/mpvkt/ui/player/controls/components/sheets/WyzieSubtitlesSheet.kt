@@ -73,37 +73,43 @@ fun WyzieSubtitlesSheet(
   val scope = rememberCoroutineScope()
   val guess = remember(mediaTitle) { wyzie.seasonEpisode(mediaTitle) }
   var query by remember(mediaTitle) { mutableStateOf(wyzie.suggestedQuery(mediaTitle)) }
-  var hits by remember { mutableStateOf<List<TitleHit>?>(null) }
-  var hit by remember { mutableStateOf<TitleHit?>(null) }
-  var season by remember { mutableStateOf((guess?.first ?: 1).toString()) }
-  var episode by remember { mutableStateOf((guess?.second ?: 1).toString()) }
-  var results by remember { mutableStateOf<List<WyzieSub>?>(null) }
-  var loading by remember { mutableStateOf(false) }
-  var busyId by remember { mutableStateOf<String?>(null) }
-  var error by remember { mutableStateOf<String?>(null) }
+  var hits by remember(mediaTitle) { mutableStateOf<List<TitleHit>?>(null) }
+  var hit by remember(mediaTitle) { mutableStateOf<TitleHit?>(null) }
+  var season by remember(mediaTitle) { mutableStateOf((guess?.first ?: 1).toString()) }
+  var episode by remember(mediaTitle) { mutableStateOf((guess?.second ?: 1).toString()) }
+  var results by remember(mediaTitle) { mutableStateOf<List<WyzieSub>?>(null) }
+  var loading by remember(mediaTitle) { mutableStateOf(false) }
+  var busyId by remember(mediaTitle) { mutableStateOf<String?>(null) }
+  var error by remember(mediaTitle) { mutableStateOf<String?>(null) }
+  var searchJob by remember(mediaTitle) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
   var needsKey by remember { mutableStateOf(!wyzie.keyConfigured) }
   val searchFailed = stringResource(R.string.wyzie_search_failed)
   val downloadFailed = stringResource(R.string.wyzie_download_failed)
 
   fun findTitles() {
-    scope.launch {
+    searchJob?.cancel()
+    searchJob = scope.launch {
       loading = true
       error = null
       hit = null
       results = null
       try {
         hits = wyzie.searchTitles(query)
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
       } catch (e: SubtitleException) {
         error = e.message
       } catch (e: Exception) {
         error = e.message ?: searchFailed
+      } finally {
+        loading = false
       }
-      loading = false
     }
   }
 
   fun findSubs(chosen: TitleHit) {
-    scope.launch {
+    searchJob?.cancel()
+    searchJob = scope.launch {
       loading = true
       error = null
       try {
@@ -113,12 +119,15 @@ fun WyzieSubtitlesSheet(
           episode = if (chosen.isSeries) episode.toIntOrNull() else null,
           mediaTitle = mediaTitle,
         )
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
       } catch (e: SubtitleException) {
         error = e.message
       } catch (e: Exception) {
         error = e.message ?: searchFailed
+      } finally {
+        loading = false
       }
-      loading = false
     }
   }
 
@@ -160,7 +169,11 @@ fun WyzieSubtitlesSheet(
       )
       Button(onClick = { findTitles() }, enabled = !loading && query.isNotBlank()) {
         if (loading && hit == null) {
-          CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+          CircularProgressIndicator(
+            Modifier.size(18.dp),
+            color = androidx.compose.material3.LocalContentColor.current,
+            strokeWidth = 2.dp,
+          )
         } else {
           Text(stringResource(R.string.wyzie_find_title))
         }
@@ -173,8 +186,10 @@ fun WyzieSubtitlesSheet(
           if (list.isEmpty()) Text(stringResource(R.string.wyzie_no_titles))
           list.forEach { title ->
             TitleRow(title) {
-              hit = title
-              if (!title.isSeries) findSubs(title)
+              if (!loading) {
+                hit = title
+                if (!title.isSeries) findSubs(title)
+              }
             }
           }
         }
@@ -204,7 +219,7 @@ fun WyzieSubtitlesSheet(
             Text(stringResource(R.string.wyzie_find_subs))
           }
         }
-        TextButton(onClick = { hit = null; results = null }) {
+        TextButton(onClick = { searchJob?.cancel(); loading = false; hit = null; results = null }) {
           Text(stringResource(R.string.wyzie_pick_another))
         }
         if (loading) {
@@ -228,15 +243,18 @@ fun WyzieSubtitlesSheet(
                       if (saved.besideVideo) {
                         "Subtitle saved beside video: ${saved.file.name}"
                       } else {
-                        "Couldn't save beside the video. Saved in app folder: ${saved.file.absolutePath}"
+                        "Saved in app folder: ${saved.file.name}"
                       },
                       Toast.LENGTH_LONG,
                     ).show()
                     onDismissRequest()
+                  } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                   } catch (e: Exception) {
                     error = e.message ?: downloadFailed
+                  } finally {
+                    busyId = null
                   }
-                  busyId = null
                 }
               },
             )

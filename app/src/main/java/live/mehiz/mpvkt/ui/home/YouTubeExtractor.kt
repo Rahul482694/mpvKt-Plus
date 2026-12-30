@@ -29,7 +29,14 @@ internal object YouTubeExtractor {
   private val HOSTS = listOf("youtube.com", "youtu.be", "youtube-nocookie.com")
 
   fun handles(url: String): Boolean {
-    val host = url.lowercase().substringAfter("://").substringBefore('/').substringBefore('?')
+    val lower = url.trim().lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    val host = lower.substringAfter("://")
+      .substringBefore('/')
+      .substringBefore('?')
+      .substringBefore('#')
+      .substringAfterLast('@')
+      .substringBefore(':')
     return HOSTS.any { host == it || host.endsWith(".$it") }
   }
 

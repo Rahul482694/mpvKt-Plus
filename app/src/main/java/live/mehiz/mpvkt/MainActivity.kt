@@ -42,12 +42,15 @@ class MainActivity : ComponentActivity() {
     setContent {
       val dark by appearancePreferences.darkMode.collectAsState()
       val isSystemInDarkTheme = isSystemInDarkTheme()
-      enableEdgeToEdge(
-        SystemBarStyle.auto(
-          lightScrim = Color.White.toArgb(),
-          darkScrim = Color.White.toArgb(),
-        ) { dark == DarkMode.Dark || (dark == DarkMode.System && isSystemInDarkTheme) },
-      )
+      val isDark = dark == DarkMode.Dark || (dark == DarkMode.System && isSystemInDarkTheme)
+      androidx.compose.runtime.LaunchedEffect(isDark) {
+        enableEdgeToEdge(
+          SystemBarStyle.auto(
+            lightScrim = Color.White.toArgb(),
+            darkScrim = Color.Black.toArgb(),
+          ) { isDark },
+        )
+      }
       MpvKtTheme { Surface { Navigator() } }
     }
   }

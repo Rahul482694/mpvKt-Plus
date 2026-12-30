@@ -91,6 +91,7 @@ class SubtitleSettings(private val mpv: MPV, private val preferences: SubtitlesP
 
   fun setOverrideAss(value: Boolean) {
     mpv.prop("sub-ass-override", if (value) "force" else "scale")
+    mpv.prop("sub-ass-justify", if (value) "yes" else "no")
     preferences.overrideAssSubs.set(value)
   }
 
@@ -111,7 +112,6 @@ class SubtitleSettings(private val mpv: MPV, private val preferences: SubtitlesP
   fun resetTypography() {
     mpv.prop("sub-bold", preferences.bold.deleteAndGet())
     mpv.prop("sub-italic", preferences.italic.deleteAndGet())
-    mpv.prop("sub-ass-justify", preferences.overrideAssSubs.deleteAndGet())
     mpv.prop("sub-justify", preferences.justification.deleteAndGet().value)
     mpv.prop("sub-font", preferences.font.deleteAndGet())
     mpv.prop("sub-font-size", preferences.fontSize.deleteAndGet())
@@ -123,8 +123,9 @@ class SubtitleSettings(private val mpv: MPV, private val preferences: SubtitlesP
   fun resetMisc() {
     mpv.prop("sub-pos", preferences.subPos.deleteAndGet())
     mpv.prop("sub-scale", preferences.subScale.deleteAndGet())
-    preferences.overrideAssSubs.delete()
-    mpv.prop("sub-ass-override", "scale")
+    val override = preferences.overrideAssSubs.deleteAndGet()
+    mpv.prop("sub-ass-override", if (override) "force" else "scale")
+    mpv.prop("sub-ass-justify", if (override) "yes" else "no")
   }
 
   fun setDelay(ms: Int) {

@@ -40,8 +40,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -74,23 +77,29 @@ import java.io.InputStreamReader
 class CrashActivity : ComponentActivity() {
 
   private val clipboardManager by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager }
-  private lateinit var logcat: String
+  private var logcat by mutableStateOf("")
   private val appearancePreferences = App.graph.appearancePreferences
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    lifecycle.coroutineScope.launch {
-      logcat = collectLogcat()
+    lifecycle.coroutineScope.launch(Dispatchers.IO) {
+      val collected = collectLogcat()
+      withContext(Dispatchers.Main) {
+        logcat = collected
+      }
     }
     setContent {
       val dark by appearancePreferences.darkMode.collectAsState()
       val isSystemInDarkTheme = isSystemInDarkTheme()
-      enableEdgeToEdge(
-        SystemBarStyle.auto(
-          lightScrim = Color.White.toArgb(),
-          darkScrim = Color.White.toArgb(),
-        ) { dark == DarkMode.Dark || (dark == DarkMode.System && isSystemInDarkTheme) },
-      )
+      val isDark = dark == DarkMode.Dark || (dark == DarkMode.System && isSystemInDarkTheme)
+      LaunchedEffect(isDark) {
+        enableEdgeToEdge(
+          SystemBarStyle.auto(
+            lightScrim = Color.White.toArgb(),
+            darkScrim = Color.Black.toArgb(),
+          ) { isDark },
+        )
+      }
       MpvKtTheme {
         CrashScreen(intent.getStringExtra("exception") ?: "")
       }
@@ -129,16 +138,19 @@ class CrashActivity : ComponentActivity() {
     }.toString()
 
     fun collectLogcat(): String {
-      val process = Runtime.getRuntime()
-      val reader = BufferedReader(InputStreamReader(process.exec("logcat -d").inputStream))
-      val logcat = StringBuilder()
-      // reader.lines() looks much nicer so why not use it on devices that support it?
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-        reader.lines().forEach(logcat::appendLine)
-      } else {
-        reader.readLines().forEach(logcat::appendLine)
+      var process: Process? = null
+      return try {
+        process = Runtime.getRuntime().exec("logcat -d")
+        val logcat = StringBuilder()
+        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+          reader.forEachLine(logcat::appendLine)
+        }
+        logcat.toString()
+      } catch (e: Exception) {
+        "Failed to collect logcat: ${e.message ?: e.javaClass.simpleName}"
+      } finally {
+        process?.destroy()
       }
-      return logcat.toString()
     }
 
     fun collectDeviceInfo(): String = """
@@ -217,11 +229,12 @@ class CrashActivity : ComponentActivity() {
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.medium),
       ) {
-        Spacer(Modifier.height(paddingValues.calculateTopPadding()))
         Icon(
           Icons.Outlined.BugReport,
           null,
-          modifier = Modifier.size(48.dp),
+          modifier = Modifier
+            .padding(top = MaterialTheme.spacing.medium)
+            .size(48.dp),
           tint = MaterialTheme.colorScheme.primary,
         )
         Text(
