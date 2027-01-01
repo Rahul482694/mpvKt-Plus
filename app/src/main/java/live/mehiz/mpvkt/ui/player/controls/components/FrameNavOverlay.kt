@@ -27,11 +27,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -70,7 +68,6 @@ import kotlin.math.roundToInt
  *
  * Uses lightweight on-demand frame polling ONLY while open (zero overhead during normal playback).
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FrameNavOverlay(
   playerManager: PlayerManager,
@@ -257,49 +254,69 @@ fun FrameNavOverlay(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         if (totalFrames > 1) {
-          Slider(
-            value = displayFrame.toFloat().coerceIn(1f, totalFrames.toFloat()),
-            onValueChange = {
-              isDragging = true
-              val next = it.roundToInt().coerceIn(1, totalFrames)
-              displayFrame = next
-              scheduleFrameSeek(next)
-            },
-            onValueChangeFinished = {
-              isDragging = false
-              scheduleFrameSeek(displayFrame, immediate = true)
-            },
-            valueRange = 1f..totalFrames.toFloat(),
-            thumb = {
-              Box(
-                modifier = Modifier
-                  .size(16.dp)
-                  .clip(CircleShape)
-                  .background(accentColor),
-              )
-            },
-            track = { sliderState ->
-              val fraction = ((sliderState.value - sliderState.valueRange.start) /
-                (sliderState.valueRange.endInclusive - sliderState.valueRange.start).coerceAtLeast(1f))
-                .coerceIn(0f, 1f)
-              Box(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .height(4.dp)
-                  .clip(CircleShape)
-                  .background(Color.White.copy(alpha = 0.28f)),
-              ) {
+          val fraction = ((displayFrame - 1).toFloat() / (totalFrames - 1).coerceAtLeast(1).toFloat())
+            .coerceIn(0f, 1f)
+          Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+              .weight(1f)
+              .height(36.dp)
+              .pointerInput(totalFrames) {
+                detectTapGestures { offset ->
+                  val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                  val target = (1 + (f * (totalFrames - 1))).roundToInt().coerceIn(1, totalFrames)
+                  scheduleFrameSeek(target, immediate = true)
+                }
+              }
+              .pointerInput(totalFrames) {
+                detectHorizontalDragGestures(
+                  onDragStart = { isDragging = true },
+                  onHorizontalDrag = { change, _ ->
+                    change.consume()
+                    val f = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val target = (1 + (f * (totalFrames - 1))).roundToInt().coerceIn(1, totalFrames)
+                    displayFrame = target
+                    scheduleFrameSeek(target)
+                  },
+                  onDragEnd = {
+                    isDragging = false
+                    scheduleFrameSeek(displayFrame, immediate = true)
+                  },
+                  onDragCancel = { isDragging = false },
+                )
+              },
+          ) {
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.28f)),
+            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              if (fraction > 0f) {
                 Box(
                   modifier = Modifier
-                    .fillMaxWidth(fraction)
+                    .weight(fraction)
                     .height(4.dp)
                     .clip(CircleShape)
                     .background(accentColor),
                 )
               }
-            },
-            modifier = Modifier.weight(1f),
-          )
+              Box(
+                modifier = Modifier
+                  .size(14.dp)
+                  .clip(CircleShape)
+                  .background(accentColor),
+              )
+              if (fraction < 1f) {
+                Box(modifier = Modifier.weight(1f - fraction))
+              }
+            }
+          }
         } else {
           Box(modifier = Modifier.weight(1f))
         }
