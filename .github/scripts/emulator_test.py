@@ -632,7 +632,8 @@ def main():
             )
             record("local server settings open", has_form)
             check_no_overflow("local-server-off")
-            sw = find(tree, cls="android.widget.Switch")
+            switches = [n for n in nodes(tree) if n.get("checkable") == "true"]
+            sw = switches[0] if switches else None
             if sw is not None:
                 tap_node(sw)
                 time.sleep(3)
@@ -643,10 +644,42 @@ def main():
                     and find(tree_on, text="http://mpvui.local:8080") is not None,
                 )
                 check_no_overflow("local-server-on")
-                sw_on = find(tree_on, cls="android.widget.Switch")
-                if sw_on is not None:
-                    tap_node(sw_on)
+                # Real end-to-end HTTP verification via adb forward (GET, Range 206, DELETE/POST 405).
+                import json as _json
+                import urllib.error as _urlerr
+                import urllib.request as _urlreq
+                try:
+                    adb("forward", "tcp:18080", "tcp:8080")
+                    with _urlreq.urlopen("http://127.0.0.1:18080/api/videos", timeout=8) as resp:
+                        vids = _json.loads(resp.read().decode("utf-8"))
+                    has_sample = any("sample-video.mp4" in v.get("name", "") for v in vids)
+                    record("local server /api/videos lists sample video", has_sample, f"count={len(vids)}")
+                    if vids:
+                        stream_url = "http://127.0.0.1:18080" + vids[0]["streamUrl"]
+                        req = _urlreq.Request(stream_url, headers={"Range": "bytes=0-1023"})
+                        with _urlreq.urlopen(req, timeout=8) as sresp:
+                            body = sresp.read()
+                            record(
+                                "local server Range 206 seeking works",
+                                sresp.status == 206 and len(body) == 1024,
+                                f"status={sresp.status} bytes={len(body)}",
+                            )
+                        del_req = _urlreq.Request(stream_url, method="DELETE")
+                        try:
+                            _urlreq.urlopen(del_req, timeout=5)
+                            record("local server rejects DELETE (read-only)", False, "unexpected 2xx")
+                        except _urlerr.HTTPError as he:
+                            record("local server rejects DELETE (read-only)", he.code == 405, f"status={he.code}")
+                except Exception as exc:
+                    record("local server HTTP end-to-end check", False, str(exc))
+                finally:
+                    adb("forward", "--remove", "tcp:18080")
+                sw_on_list = [n for n in nodes(tree_on) if n.get("checkable") == "true"]
+                if sw_on_list:
+                    tap_node(sw_on_list[0])
                     time.sleep(2)
+            else:
+                record("local server starts broadcasting", False, "switch not found")
             back(2)
         if tap_text_scroll("preferences", "About", wait=3):
             time.sleep(2)
