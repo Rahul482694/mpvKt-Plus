@@ -163,9 +163,13 @@ fun FrameNavOverlay(
     repeatJob = null
   }
 
-  val accentColor = MaterialTheme.colorScheme.primary
-  val pillBg = Color.Black.copy(alpha = 0.70f)
-  val pillBorder = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+  val accentColor = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+    MaterialTheme.colorScheme.primary
+  } else {
+    MaterialTheme.colorScheme.primaryContainer
+  }
+  val pillBg = Color.Black.copy(alpha = 0.72f)
+  val pillBorder = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f))
 
   Box(
     modifier = modifier
