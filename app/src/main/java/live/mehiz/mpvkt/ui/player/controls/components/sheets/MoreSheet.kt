@@ -2,6 +2,7 @@ package live.mehiz.mpvkt.ui.player.controls.components.sheets
 
 import android.text.format.DateUtils
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,16 +17,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.HeadsetOff
 import androidx.compose.material.icons.filled.KeyboardAlt
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.BlurOn
+import androidx.compose.material.icons.outlined.Camera
+import androidx.compose.material.icons.outlined.Flip
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,7 +56,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -67,12 +77,20 @@ fun MoreSheet(
   statisticsPage: Int,
   audioChannels: AudioChannels,
   remainingTime: Int,
+  mirror: Boolean,
+  flipVertical: Boolean,
+  ambientMode: Boolean,
   onStartTimer: (Int) -> Unit,
   onBackgroundPlaybackChange: (Boolean) -> Unit,
   onStatisticsPageChange: (Int) -> Unit,
   onCustomButtonClick: (CustomButtonEntity) -> Unit,
   onCustomButtonLongClick: (CustomButtonEntity) -> Unit,
   onAudioChannelsChange: (AudioChannels) -> Unit,
+  onOpenFrameNav: () -> Unit,
+  onToggleMirror: () -> Unit,
+  onToggleFlipVertical: () -> Unit,
+  onToggleAmbientMode: () -> Unit,
+  onTakeScreenshot: () -> Unit,
   onDismissRequest: () -> Unit,
   onEnterFiltersPanel: () -> Unit,
   customButtons: ImmutableList<CustomButtonEntity>,
@@ -98,7 +116,7 @@ fun MoreSheet(
           text = stringResource(id = R.string.player_sheets_more_title),
           style = MaterialTheme.typography.headlineMedium,
           maxLines = 1,
-          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+          overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f, fill = false),
         )
         Row(
@@ -158,6 +176,57 @@ fun MoreSheet(
           }
         }
       }
+
+      // Quick tools grid: Frame Nav, Mirror, Flip Vert, Ambient, Screenshot
+      Text(
+        text = "Tools",
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+        verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+      ) {
+        MoreToolTile(
+          label = "Frame Nav",
+          icon = Icons.Outlined.Camera,
+          active = false,
+          onClick = {
+            onDismissRequest()
+            onOpenFrameNav()
+          },
+        )
+        MoreToolTile(
+          label = "Mirror",
+          icon = Icons.Outlined.Flip,
+          active = mirror,
+          onClick = onToggleMirror,
+        )
+        MoreToolTile(
+          label = "Flip Vert",
+          icon = Icons.Outlined.Flip,
+          iconRotation = 90f,
+          active = flipVertical,
+          onClick = onToggleFlipVertical,
+        )
+        MoreToolTile(
+          label = "Ambient",
+          icon = Icons.Outlined.BlurOn,
+          active = ambientMode,
+          onClick = onToggleAmbientMode,
+        )
+        MoreToolTile(
+          label = "Screenshot",
+          icon = Icons.Outlined.PhotoCamera,
+          active = false,
+          onClick = {
+            onDismissRequest()
+            onTakeScreenshot()
+          },
+        )
+      }
+
       Text(stringResource(R.string.player_sheets_stats_page_title))
       LazyRow(
         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
@@ -222,6 +291,60 @@ fun MoreSheet(
           )
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun MoreToolTile(
+  label: String,
+  icon: ImageVector,
+  active: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  iconRotation: Float = 0f,
+) {
+  val containerColor = if (active) {
+    MaterialTheme.colorScheme.primaryContainer
+  } else {
+    MaterialTheme.colorScheme.surfaceContainerHigh
+  }
+  val contentColor = if (active) {
+    MaterialTheme.colorScheme.onPrimaryContainer
+  } else {
+    MaterialTheme.colorScheme.onSurface
+  }
+  val border = if (active) {
+    BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+  } else {
+    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+  }
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(14.dp),
+    color = containerColor,
+    contentColor = contentColor,
+    border = border,
+    modifier = modifier,
+  ) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = label,
+        modifier = Modifier
+          .size(20.dp)
+          .graphicsLayer { rotationZ = iconRotation },
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge,
+        maxLines = 1,
+        softWrap = false,
+      )
     }
   }
 }

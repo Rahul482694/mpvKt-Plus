@@ -705,6 +705,9 @@ private fun PlayerSheetsHost(
   val audioChannels by playerManager.audio.channels.collectAsState()
   val pitchCorrection by playerManager.audio.pitchCorrection.collectAsState()
   val customButtons by viewModel.customButtons.collectAsState()
+  val mirror by playerManager.video.mirror.collectAsState()
+  val flipVertical by playerManager.video.flipVertical.collectAsState()
+  val ambientMode by playerManager.video.ambientMode.collectAsState()
 
   PlayerSheets(
     sheetShown = sheetShown,
@@ -743,12 +746,34 @@ private fun PlayerSheetsHost(
     statisticsPage = statisticsPage,
     audioChannels = audioChannels,
     sleepTimerTimeRemaining = sleepTimerTimeRemaining,
+    mirror = mirror,
+    flipVertical = flipVertical,
+    ambientMode = ambientMode,
     onStartSleepTimer = playerManager.playback::startSleepTimer,
     onBackgroundPlaybackChange = playerPreferences.automaticBackgroundPlayback::set,
     onStatisticsPageChange = playerManager.video::setStatisticsPage,
     onAudioChannelsChange = playerManager.audio::setChannels,
     onCustomButtonClick = playerManager::runCustomButton,
     onCustomButtonLongClick = { playerManager.runCustomButton(it, longPress = true) },
+    onOpenFrameNav = viewModel::openFrameNav,
+    onToggleMirror = playerManager.video::toggleMirror,
+    onToggleFlipVertical = playerManager.video::toggleFlipVertical,
+    onToggleAmbientMode = playerManager.video::toggleAmbientMode,
+    onTakeScreenshot = {
+      qualityScope.launch {
+        playerManager.video.takeScreenshot(context, mediaTitle, includeSubtitles = true)
+          .onSuccess { path ->
+            android.widget.Toast.makeText(context, "Saved: $path", android.widget.Toast.LENGTH_SHORT).show()
+          }
+          .onFailure { err ->
+            android.widget.Toast.makeText(
+              context,
+              "Screenshot failed: ${err.message ?: err.javaClass.simpleName}",
+              android.widget.Toast.LENGTH_LONG,
+            ).show()
+          }
+      }
+    },
     buttons = customButtons.getButtons().toImmutableList(),
     onOpenPanel = onOpenPanel,
     onPitchCorrectionChange = playerManager.audio::setPitchCorrection,

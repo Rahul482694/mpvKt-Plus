@@ -15,6 +15,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -111,6 +112,13 @@ object PreferencesScreen : Screen {
             summary = { Text("Version, Nightly/Stable channel, update now, weekly auto-update") },
             icon = { Icon(Icons.Outlined.Download, null) },
             onClick = { backstack.add(YtDlpPreferencesScreen) },
+          )
+          preference(
+            key = "localServer",
+            title = { Text("Local server") },
+            summary = { Text("Broadcast videos over Wi-Fi with a custom .local name (read-only)") },
+            icon = { Icon(Icons.Outlined.WifiTethering, null) },
+            onClick = { backstack.add(LocalServerPreferencesScreen) },
           )
           preference(
             key = "advanced",

@@ -41,6 +41,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -48,6 +49,7 @@ import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toAndroidRect
 import androidx.compose.ui.layout.boundsInWindow
@@ -70,6 +72,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.ui.player.controls.PlayerControls
+import live.mehiz.mpvkt.ui.player.controls.components.AmbientBackdrop
+import live.mehiz.mpvkt.ui.player.controls.components.FrameNavOverlay
 import live.mehiz.mpvkt.ui.theme.MpvKtTheme
 
 @Suppress("TooManyFunctions")
@@ -122,6 +126,10 @@ class PlayerActivity : AppCompatActivity() {
     setOrientation()
     setContent {
       MpvKtTheme {
+        val frameNavShown by viewModel.frameNavShown.collectAsState()
+        BackHandler(enabled = frameNavShown) {
+          viewModel.closeFrameNav()
+        }
         Box(modifier = Modifier.fillMaxSize()) {
           AndroidView(
             factory = { player },
@@ -129,10 +137,20 @@ class PlayerActivity : AppCompatActivity() {
               pipRect = it.boundsInWindow().toAndroidRect()
             },
           )
-          PlayerControls(
-            viewModel = viewModel,
-            onBackPress = ::finish,
+          AmbientBackdrop(
+            playerManager = service.playerManager,
           )
+          if (frameNavShown) {
+            FrameNavOverlay(
+              playerManager = service.playerManager,
+              onDismiss = viewModel::closeFrameNav,
+            )
+          } else {
+            PlayerControls(
+              viewModel = viewModel,
+              onBackPress = ::finish,
+            )
+          }
           resolveStatus?.let { status ->
             Column(
               modifier = Modifier.align(Alignment.Center),

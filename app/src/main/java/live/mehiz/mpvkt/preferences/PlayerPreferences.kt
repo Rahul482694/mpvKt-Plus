@@ -55,4 +55,5 @@ class PlayerPreferences(preferenceStore: PreferenceStore) {
   val panelTransparency = preferenceStore.getFloat("panel_transparency", 0.6f)
 
   val primaryCustomButtonId = preferenceStore.getInt("player_custom_button_id", 0)
+  val ambientMode = preferenceStore.getBoolean("ambient_mode", false)
 }

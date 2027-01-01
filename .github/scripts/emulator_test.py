@@ -622,6 +622,32 @@ def main():
             record("yt-dlp settings open", has_top and has_update)
             check_no_overflow("ytdlp-preferences")
             back(2)
+        # Local media server settings: open, verify custom .local URL, toggle on & verify read-only HTTP server, toggle off.
+        if tap_text_scroll("preferences", "Local server", wait=3):
+            time.sleep(2)
+            tree = dump("local-server-off")
+            has_form = (
+                find(tree, text="Custom network name") is not None
+                and find(tree, text="mpvui.local", contains=True) is not None
+            )
+            record("local server settings open", has_form)
+            check_no_overflow("local-server-off")
+            sw = find(tree, cls="android.widget.Switch")
+            if sw is not None:
+                tap_node(sw)
+                time.sleep(3)
+                tree_on = dump("local-server-on")
+                record(
+                    "local server starts broadcasting",
+                    find(tree_on, text="Broadcasting videos") is not None
+                    and find(tree_on, text="http://mpvui.local:8080") is not None,
+                )
+                check_no_overflow("local-server-on")
+                sw_on = find(tree_on, cls="android.widget.Switch")
+                if sw_on is not None:
+                    tap_node(sw_on)
+                    time.sleep(2)
+            back(2)
         if tap_text_scroll("preferences", "About", wait=3):
             time.sleep(2)
             tree = dump("about")
@@ -681,6 +707,39 @@ def main():
             back(2)
         else:
             record("subtitle sheet opens", False, f"top controls found: {len(top)}")
+
+        # More sheet (3-dots): verify Frame Nav, Mirror, Flip Vert, Ambient, Screenshot tools.
+        tree = dump("player-before-more")
+        more_node = find(tree, desc="More")
+        if more_node is None:
+            width, height = screen_size()
+            adb("shell", "input", "tap", str(height // 2), str(width // 2))
+            time.sleep(2)
+            tree = dump("player-before-more")
+            more_node = find(tree, desc="More")
+        if more_node is not None:
+            tap_node(more_node)
+            time.sleep(2)
+            more_tree = dump("more-sheet")
+            tools_ok = all(
+                find(more_tree, text=lbl) is not None
+                for lbl in ("Frame Nav", "Mirror", "Flip Vert", "Ambient", "Screenshot")
+            )
+            record("more sheet shows all new tools", tools_ok)
+            check_no_overflow("more-sheet")
+            if tap_text("more-sheet", "Frame Nav", wait=2):
+                time.sleep(2)
+                fn_tree = dump("frame-nav")
+                record("frame nav shows Frame counter", find(fn_tree, text="Frame:", contains=True) is not None)
+                check_no_overflow("frame-nav")
+                close_node = find(fn_tree, desc="Close frame navigation")
+                if close_node is not None:
+                    tap_node(close_node)
+                    time.sleep(1)
+                else:
+                    back(1)
+        else:
+            record("more sheet opens", False, "More button not found")
         back(3)
 
     logcat = adb("logcat", "-d").stdout

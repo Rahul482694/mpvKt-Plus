@@ -1,10 +1,23 @@
 package live.mehiz.mpvkt.ui.player.manager
 
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Log
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.prop
 import `is`.xyz.mpv.propFlow
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import live.mehiz.mpvkt.preferences.AdvancedPreferences
 import live.mehiz.mpvkt.preferences.DecoderPreferences
 import live.mehiz.mpvkt.preferences.PlayerPreferences
@@ -12,9 +25,16 @@ import live.mehiz.mpvkt.preferences.preference.deleteAndGet
 import live.mehiz.mpvkt.ui.player.DebandSettings
 import live.mehiz.mpvkt.ui.player.Debanding
 import live.mehiz.mpvkt.ui.player.Decoder
+import live.mehiz.mpvkt.ui.player.TAG
 import live.mehiz.mpvkt.ui.player.VideoAspect
 import live.mehiz.mpvkt.ui.player.VideoFilters
 import live.mehiz.mpvkt.ui.player.mapState
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 class VideoSettings(
   private val mpv: MPV,
@@ -37,6 +57,22 @@ class VideoSettings(
   }
   val statisticsPage: StateFlow<Int> = advancedPreferences.enabledStatisticsPage.stateIn(scope)
   val aspect: StateFlow<VideoAspect> = playerPreferences.videoAspect.stateIn(scope)
+  val ambientMode: StateFlow<Boolean> = playerPreferences.ambientMode.stateIn(scope)
+  val videoAspectValue: StateFlow<Double> = mpv.propFlow("video-params/aspect", 0.0)
+  val videoRotateValue: StateFlow<Int> = mpv.propFlow("video-params/rotate", 0)
+  val estimatedFrameNumber: StateFlow<Int> = mpv.propFlow("estimated-frame-number", -1)
+  val estimatedFrameCount: StateFlow<Int> = mpv.propFlow("estimated-frame-count", 0)
+  val containerFps: StateFlow<Double> = mpv.propFlow("container-fps", 0.0)
+  val timePosPrecise: StateFlow<Double> = mpv.propFlow("time-pos", 0.0)
+  val durationPrecise: StateFlow<Double> = mpv.propFlow("duration", 0.0)
+
+  private val _mirror = MutableStateFlow(false)
+  val mirror: StateFlow<Boolean> = _mirror.asStateFlow()
+
+  private val _flipVertical = MutableStateFlow(false)
+  val flipVertical: StateFlow<Boolean> = _flipVertical.asStateFlow()
+
+  private var hwdecBeforeFlip: String? = null
 
   fun setDecoder(decoder: Decoder) {
     mpv.prop("hwdec", decoder.value)
@@ -51,6 +87,198 @@ class VideoSettings(
         Decoder.AutoCopy, Decoder.Auto -> Decoder.SW
       },
     )
+  }
+
+  /**
+   * Toggle horizontal flip (mirror).
+   * Zero-copy Android mediacodec ignores libmpv video filters, so temporarily switch
+   * to mediacodec-copy while either flip is active and restore afterward.
+   */
+  fun toggleMirror() {
+    setMirror(!_mirror.value)
+  }
+
+  fun setMirror(enabled: Boolean) {
+    _mirror.value = enabled
+    applyFlipFilters()
+  }
+
+  fun toggleFlipVertical() {
+    setFlipVertical(!_flipVertical.value)
+  }
+
+  fun setFlipVertical(enabled: Boolean) {
+    _flipVertical.value = enabled
+    applyFlipFilters()
+  }
+
+  private fun applyFlipFilters() {
+    val needFilter = _mirror.value || _flipVertical.value
+    if (needFilter) {
+      val currentHwdec = runCatching { mpv.getPropertyString("hwdec-current") }.getOrNull()
+      if (currentHwdec == "mediacodec") {
+        if (hwdecBeforeFlip == null) {
+          hwdecBeforeFlip = runCatching { mpv.getPropertyString("hwdec") }.getOrNull() ?: "auto"
+        }
+        runCatching { mpv.prop("hwdec", "mediacodec-copy") }
+      }
+    } else if (hwdecBeforeFlip != null) {
+      val prev = hwdecBeforeFlip!!
+      hwdecBeforeFlip = null
+      runCatching { mpv.prop("hwdec", prev) }
+    }
+
+    runCatching { mpv.command("vf", "remove", "@mirror") }
+    runCatching { mpv.command("vf", "remove", "@vflip") }
+    if (_mirror.value) {
+      runCatching { mpv.command("vf", "add", "@mirror:hflip") }
+    }
+    if (_flipVertical.value) {
+      runCatching { mpv.command("vf", "add", "@vflip:vflip") }
+    }
+  }
+
+  fun toggleAmbientMode() {
+    playerPreferences.ambientMode.set(!ambientMode.value)
+  }
+
+  fun stepFrameForward() {
+    runCatching { mpv.command("frame-step") }
+  }
+
+  fun stepFrameBackward() {
+    runCatching { mpv.command("frame-back-step") }
+  }
+
+  fun currentFrameNumber(): Int {
+    val est = estimatedFrameNumber.value
+    if (est >= 0) return est + 1
+    val fps = effectiveFps()
+    val pos = timePosPrecise.value
+    return (pos * fps).roundToInt().coerceAtLeast(1)
+  }
+
+  fun totalFrameCount(): Int {
+    val est = estimatedFrameCount.value
+    if (est > 0) return est
+    val fps = effectiveFps()
+    val dur = durationPrecise.value
+    return (dur * fps).roundToInt().coerceAtLeast(1)
+  }
+
+  private fun effectiveFps(): Double {
+    val fps = containerFps.value
+    return if (fps > 1.0 && fps < 240.0) fps else 30.0
+  }
+
+  fun seekToFrame(frameOneBased: Int) {
+    val total = totalFrameCount()
+    val targetFrame = frameOneBased.coerceIn(1, total)
+    val fps = effectiveFps()
+    val targetSeconds = ((targetFrame - 1).coerceAtLeast(0) / fps).coerceIn(
+      0.0,
+      durationPrecise.value.coerceAtLeast(0.0),
+    )
+    runCatching {
+      mpv.prop("pause", true)
+      mpv.command("seek", String.format(Locale.US, "%.4f", targetSeconds), "absolute+exact")
+    }
+  }
+
+  fun grabLowResBitmap(width: Int = 96): Bitmap? {
+    val raw = runCatching { mpv.grabThumbnail(width) }.getOrNull() ?: return null
+    val flipH = _mirror.value
+    val flipV = _flipVertical.value
+    if (!flipH && !flipV) return raw
+    return runCatching {
+      val matrix = Matrix().apply {
+        preScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+      }
+      Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
+        if (it !== raw) raw.recycle()
+      }
+    }.getOrDefault(raw)
+  }
+
+  /**
+   * Captures the current video frame (without UI controls) and publishes it to Pictures/MPV UI
+   * via MediaStore so it appears immediately in the Gallery on Android 7-16.
+   */
+  suspend fun takeScreenshot(
+    context: Context,
+    mediaTitle: String,
+    includeSubtitles: Boolean = true,
+  ): Result<String> = withContext(Dispatchers.IO) {
+    val tempDir = File(context.cacheDir, "screenshots").apply { mkdirs() }
+    val safeTitle = mediaTitle
+      .substringBeforeLast('.')
+      .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+      .trim('_')
+      .take(40)
+      .ifBlank { "frame" }
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+    val fileName = "MPV_UI_${safeTitle}_$stamp.png"
+    val tempFile = File(tempDir, fileName)
+    try {
+      val flags = if (includeSubtitles) "subtitles" else "video"
+      val cmdOk = runCatching {
+        mpv.command("screenshot-to-file", tempFile.absolutePath, flags)
+        true
+      }.getOrDefault(false)
+
+      // Some streams/renderers may not flush screenshot-to-file synchronously; fallback to grabThumbnail.
+      if (!cmdOk || !tempFile.exists() || tempFile.length() == 0L) {
+        val fallback = runCatching { mpv.grabThumbnail(0) }.getOrNull()
+          ?: return@withContext Result.failure(IllegalStateException("Could not capture current frame"))
+        try {
+          FileOutputStream(tempFile).use { out ->
+            fallback.compress(Bitmap.CompressFormat.PNG, 100, out)
+          }
+        } finally {
+          if (!fallback.isRecycled) fallback.recycle()
+        }
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+          put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+          put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+          put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MPV UI")
+          put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+          ?: return@withContext Result.failure(IllegalStateException("MediaStore rejected screenshot"))
+        try {
+          resolver.openOutputStream(uri)?.use { out ->
+            tempFile.inputStream().use { it.copyTo(out) }
+          } ?: return@withContext Result.failure(IllegalStateException("Could not write screenshot"))
+          val doneValues = ContentValues().apply {
+            put(MediaStore.Images.Media.IS_PENDING, 0)
+          }
+          resolver.update(uri, doneValues, null, null)
+        } catch (e: Exception) {
+          runCatching { resolver.delete(uri, null, null) }
+          throw e
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        val dir = File(
+          Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+          "MPV UI",
+        ).apply { mkdirs() }
+        val target = File(dir, fileName)
+        tempFile.copyTo(target, overwrite = true)
+        MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath), arrayOf("image/png"), null)
+      }
+
+      Result.success("Pictures/MPV UI/$fileName")
+    } catch (e: Exception) {
+      Log.w(TAG, "Screenshot failed: ${e.message}", e)
+      Result.failure(e)
+    } finally {
+      runCatching { tempFile.delete() }
+    }
   }
 
   fun setDebanding(debanding: Debanding) {

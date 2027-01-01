@@ -106,13 +106,15 @@ class PlayerViewModel(
   val seekBarShown = _seekBarShown.asStateFlow()
   private val _areControlsLocked = MutableStateFlow(false)
   val areControlsLocked = _areControlsLocked.asStateFlow()
+  private val _frameNavShown = MutableStateFlow(false)
+  val frameNavShown = _frameNavShown.asStateFlow()
 
   val playerUpdate = MutableStateFlow<PlayerUpdates>(PlayerUpdates.None)
   val sheetShown = MutableStateFlow(Sheets.None)
   val panelShown = MutableStateFlow(Panels.None)
 
   fun showControls() {
-    if (sheetShown.value != Sheets.None || panelShown.value != Panels.None) return
+    if (frameNavShown.value || sheetShown.value != Sheets.None || panelShown.value != Panels.None) return
     eventChannel.trySend(Event.SetControls(true))
     _controlsShown.update { true }
   }
@@ -127,8 +129,23 @@ class PlayerViewModel(
   }
 
   fun showSeekBar() {
-    if (sheetShown.value != Sheets.None) return
+    if (frameNavShown.value || sheetShown.value != Sheets.None) return
     _seekBarShown.update { true }
+  }
+
+  fun openFrameNav() {
+    sheetShown.update { Sheets.None }
+    panelShown.update { Panels.None }
+    hideControls()
+    hideSeekBar()
+    playback.setPaused(true)
+    _frameNavShown.update { true }
+  }
+
+  fun closeFrameNav() {
+    _frameNavShown.update { false }
+    showControls()
+    showSeekBar()
   }
 
   fun lockControls() {
