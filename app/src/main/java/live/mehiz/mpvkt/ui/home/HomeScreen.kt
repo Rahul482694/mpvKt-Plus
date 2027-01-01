@@ -20,14 +20,20 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -39,6 +45,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -88,6 +95,8 @@ object HomeScreen : Screen {
     var errorDetails by remember { mutableStateOf<String?>(null) }
     var savedLinks by remember { mutableStateOf<List<SavedLink>>(emptyList()) }
     var appUpdate by remember { mutableStateOf<AppRelease?>(null) }
+    var selectionBar by remember { mutableStateOf<MediaSelectionBarState?>(null) }
+    var showSelectionMenu by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { appUpdate = checkForAppUpdate(context); prewarmYtDlp(context) }
 
     // Open a network link: save it, resolve page links with yt-dlp, resume
@@ -157,51 +166,143 @@ object HomeScreen : Screen {
 
     Scaffold(
       topBar = {
-        TopAppBar(
-          title = { Text(text = stringResource(id = R.string.app_name)) },
-          actions = {
-            IconButton(onClick = { documentPicker.launch(arrayOf("*/*")) }) {
-              Icon(
-                Icons.Default.FileOpen,
-                contentDescription = stringResource(R.string.home_pick_file),
+        val bar = selectionBar
+        if (bar != null) {
+          TopAppBar(
+            colors = TopAppBarDefaults.topAppBarColors(
+              containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ),
+            navigationIcon = {
+              IconButton(onClick = { showSelectionMenu = false; bar.onCancel() }) {
+                Icon(Icons.Default.Close, contentDescription = "Cancel selection")
+              }
+            },
+            title = {
+              Text(
+                text = "${bar.count} selected",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
-            }
-            IconButton(onClick = { directoryPicker.launch(null) }) {
-              Icon(
-                Icons.Default.FolderOpen,
-                contentDescription = stringResource(R.string.home_open_file_picker),
+            },
+            actions = {
+              IconButton(onClick = bar.onToggleSelectAll) {
+                Icon(
+                  Icons.Default.SelectAll,
+                  contentDescription = if (bar.allSelected) "Deselect all" else "Select all",
+                )
+              }
+              IconButton(onClick = bar.onShare) {
+                Icon(Icons.Default.Share, contentDescription = "Share selected")
+              }
+              IconButton(onClick = bar.onDelete) {
+                Icon(Icons.Default.Delete, contentDescription = "Delete selected")
+              }
+              IconButton(onClick = { showSelectionMenu = true }) {
+                Icon(Icons.Default.MoreVert, contentDescription = "More options")
+              }
+              DropdownMenu(
+                expanded = showSelectionMenu,
+                onDismissRequest = { showSelectionMenu = false },
+              ) {
+                if (bar.count == 1) {
+                  DropdownMenuItem(
+                    text = { Text("Play") },
+                    onClick = { showSelectionMenu = false; bar.onPlay() },
+                  )
+                  bar.onPlayFromStart?.let { onPlayFromStart ->
+                    DropdownMenuItem(
+                      text = { Text("Play from start") },
+                      onClick = { showSelectionMenu = false; onPlayFromStart() },
+                    )
+                  }
+                  DropdownMenuItem(
+                    text = { Text(if (bar.isSingleWatched) "Mark as unwatched" else "Mark as watched") },
+                    onClick = {
+                      showSelectionMenu = false
+                      if (bar.isSingleWatched) bar.onMarkUnwatched() else bar.onMarkWatched()
+                    },
+                  )
+                  DropdownMenuItem(
+                    text = { Text("File info") },
+                    onClick = { showSelectionMenu = false; bar.onFileInfo() },
+                  )
+                  if (bar.canRename) {
+                    DropdownMenuItem(
+                      text = { Text("Rename") },
+                      onClick = { showSelectionMenu = false; bar.onRename() },
+                    )
+                  }
+                } else {
+                  DropdownMenuItem(
+                    text = { Text("Mark as watched") },
+                    onClick = { showSelectionMenu = false; bar.onMarkWatched() },
+                  )
+                  DropdownMenuItem(
+                    text = { Text("Mark as unwatched") },
+                    onClick = { showSelectionMenu = false; bar.onMarkUnwatched() },
+                  )
+                }
+                bar.onAllowAllFiles?.let { onAllowAll ->
+                  DropdownMenuItem(
+                    text = { Text("Allow all-files access (optional)") },
+                    onClick = { showSelectionMenu = false; onAllowAll() },
+                  )
+                }
+              }
+            },
+          )
+        } else {
+          TopAppBar(
+            title = { Text(text = stringResource(id = R.string.app_name)) },
+            actions = {
+              IconButton(onClick = { documentPicker.launch(arrayOf("*/*")) }) {
+                Icon(
+                  Icons.Default.FileOpen,
+                  contentDescription = stringResource(R.string.home_pick_file),
+                )
+              }
+              IconButton(onClick = { directoryPicker.launch(null) }) {
+                Icon(
+                  Icons.Default.FolderOpen,
+                  contentDescription = stringResource(R.string.home_open_file_picker),
+                )
+              }
+              IconButton(onClick = { backstack.add(PreferencesScreen) }) {
+                Icon(Icons.Default.Settings, contentDescription = null)
+              }
+            },
+            navigationIcon = {
+              Image(
+                painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                contentDescription = "app_logo",
               )
-            }
-            IconButton(onClick = { backstack.add(PreferencesScreen) }) {
-              Icon(Icons.Default.Settings, contentDescription = null)
-            }
-          },
-          navigationIcon = {
-            Image(
-              painter = painterResource(id = R.drawable.ic_launcher_foreground),
-              contentDescription = "app_logo",
-            )
-          },
-        )
+            },
+          )
+        }
       },
       floatingActionButton = {
-        // Direct internet stream entry, tucked in the bottom corner.
-        FloatingActionButton(
-          onClick = {
-            savedLinks = NetworkHistory.list(context)
-            resolveError = null
-            showUrlDialog = true
-          },
-        ) {
-          Icon(
-            Icons.Default.Link,
-            contentDescription = stringResource(R.string.home_open_url),
-          )
+        if (selectionBar == null) {
+          // Direct internet stream entry, tucked in the bottom corner.
+          FloatingActionButton(
+            onClick = {
+              savedLinks = NetworkHistory.list(context)
+              resolveError = null
+              showUrlDialog = true
+            },
+          ) {
+            Icon(
+              Icons.Default.Link,
+              contentDescription = stringResource(R.string.home_open_url),
+            )
+          }
         }
       },
     ) { padding ->
       // All video files, flat, directly on the home screen.
-      MediaLibrary(modifier = Modifier.padding(padding))
+      MediaLibrary(
+        modifier = Modifier.padding(padding),
+        onSelectionBarChange = { selectionBar = it },
+      )
     }
 
     appUpdate?.let { release ->
@@ -224,6 +325,16 @@ object HomeScreen : Screen {
       // picked automatically for known video sites until he taps one himself
       var chosenMode by remember { mutableStateOf<Boolean?>(null) }
       val useYtDlp = chosenMode ?: needsYtDlp(candidateUrl)
+      // Prefetch and cache yt-dlp / YouTube links in the background so tapping Open starts immediately.
+      LaunchedEffect(candidateUrl, useYtDlp, resolving) {
+        if (!resolving && useYtDlp && candidateUrl.isNotBlank() && isURLValid(candidateUrl) &&
+          (candidateUrl.startsWith("http://", ignoreCase = true) ||
+            candidateUrl.startsWith("https://", ignoreCase = true))
+        ) {
+          delay(350)
+          prefetchStream(context, candidateUrl)
+        }
+      }
       AlertDialog(
         onDismissRequest = { if (resolving) { resolver.cancel(); resolveJob?.cancel() } else showUrlDialog = false },
         title = { Text(stringResource(R.string.home_open_url)) },

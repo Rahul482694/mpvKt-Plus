@@ -40,11 +40,13 @@ import `is`.xyz.mpv.prop
 import `is`.xyz.mpv.propFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
@@ -55,12 +57,16 @@ import live.mehiz.mpvkt.database.entities.CustomButtonEntity
 import live.mehiz.mpvkt.database.entities.PlaybackStateEntity
 import live.mehiz.mpvkt.ui.home.HomeScreen
 import live.mehiz.mpvkt.ui.home.NetworkHistory
+import live.mehiz.mpvkt.ui.home.YtDlpResolver
 import live.mehiz.mpvkt.ui.home.backgroundCacheEnabled
 import live.mehiz.mpvkt.ui.home.backgroundCacheMb
 import live.mehiz.mpvkt.ui.home.forgetStream
+import live.mehiz.mpvkt.ui.home.maxHeight
+import live.mehiz.mpvkt.ui.home.needsYtDlp
 import live.mehiz.mpvkt.ui.player.controls.components.panels.toColorHexString
 import live.mehiz.mpvkt.ui.player.manager.PlayerManager
 import java.io.File
+import kotlin.math.roundToInt
 
 @Suppress("TooManyFunctions", "LargeClass")
 class MediaPlaybackService : MediaBrowserServiceCompat() {
@@ -120,6 +126,10 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   private var voInUse = "gpu"
   private var isForeground = false
   private var isStopping = false
+  @Volatile private var isRestoringState = false
+  @Volatile private var userModifiedTracks = false
+  private var saveDebounceJob: Job? = null
+  private var preloadedAudioUrl: String? = null
 
   /** False after Android restarted the service and nothing was loaded again. */
   val hasMedia: Boolean get() = playIntent != null
@@ -189,6 +199,17 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     merge(mpv.propFlow<Long>("time-pos"), mpv.propFlow<Long>("duration"))
       .onEach { updatePlaybackState() }
       .launchIn(scope)
+    merge(
+      mpv.propFlow<String>("sid").drop(1),
+      mpv.propFlow<String>("secondary-sid").drop(1),
+      mpv.propFlow<String>("aid").drop(1),
+      mpv.propFlow<Double>("sub-delay").drop(1),
+      mpv.propFlow<Double>("secondary-sub-delay").drop(1),
+      mpv.propFlow<Double>("sub-speed").drop(1),
+      mpv.propFlow<Double>("audio-delay").drop(1),
+    )
+      .onEach { scheduleSaveState() }
+      .launchIn(scope)
     mpv.eventFlow
       .onEach { (eventId, _) ->
         when (eventId) {
@@ -238,6 +259,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
   override fun onDestroy() {
     isStopping = true
+    saveDebounceJob?.cancel()
     scope.cancel()
     ioScope.cancel()
     runCatching { unregisterReceiver(noisyReceiver) }
@@ -252,10 +274,13 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   // playback
   fun play(intent: Intent) {
     val path = getPlayableUri(intent) ?: return
+    saveDebounceJob?.cancel()
     if (fileName.isNotBlank()) saveState()
     fileLoaded = false
     originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
     mediaThumbnail = null
+    preloadedAudioUrl = null
+    userModifiedTracks = false
     playIntent = intent
     restoreAudioFocus = {}
     playerManager.thumbnailer.sourceUri = intent.data ?: intent.getParcelableExtra(Intent.EXTRA_STREAM)
@@ -617,13 +642,17 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     mpv.command("change-list", "audio-files", "clr", "")
     mpv.setPropertyString("force-media-title", intent.getStringExtra("title") ?: "")
 
-    // With named audio tracks (original + dubs) they are added in
-    // onFileLoaded via audio-add, which carries the clean language label;
-    // audio-files would show the raw stream URL as the track name instead.
-    if (intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS).isNullOrEmpty()) {
-      intent.getStringExtra(HomeScreen.EXTRA_AUDIO_URL)?.let {
-        mpv.command("change-list", "audio-files", "append", it)
-      }
+    // Attach the primary audio URL before loadfile so audio starts immediately
+    // on frame 1; additional dubs and captions are added after file load.
+    val primaryAudio = intent.getStringExtra(HomeScreen.EXTRA_AUDIO_URL)
+    val preferredTitle = intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_TITLE)
+    val preferredLang = intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_LANG)
+    val audioUrls = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS)
+    val hasNonPrimaryAudioPref = !audioUrls.isNullOrEmpty() &&
+      (!preferredTitle.isNullOrBlank() || !preferredLang.isNullOrBlank())
+    if (primaryAudio != null && (audioUrls.isNullOrEmpty() || !hasNonPrimaryAudioPref)) {
+      mpv.command("change-list", "audio-files", "append", primaryAudio)
+      preloadedAudioUrl = primaryAudio
     }
     intent.getStringArrayExtra("headers")?.toList()?.chunked(2)?.filter { it.size == 2 }?.forEach { (name, value) ->
       if (name.equals("User-Agent", ignoreCase = true)) {
@@ -654,68 +683,115 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     fileName = getFileName(intent)
     originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
     val hasExplicitPosition = intent.extras?.containsKey("position") == true
+    val hasExplicitAudioPref =
+      !intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_TITLE).isNullOrBlank() ||
+        !intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_LANG).isNullOrBlank()
     setIntentExtras(intent.extras)
     val title = mpv.getPropertyString("media-title")
     if (intent.getStringExtra("title") == null && (title.isNullOrBlank() || title.isDigitsOnly())) {
       mpv.setPropertyString("force-media-title", fileName)
     }
-    val hasAudioUrls = !intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS).isNullOrEmpty()
-    intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS)?.let { audios ->
-      val titles = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_TITLES)
-      val langs = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_LANGS)
-      val preferred = intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_LANG)
-      val preferredTitle =
-        intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_TITLE)
-      // Exact track first (official vs auto-dubbed share a language), then
-      // language, then the first track (the original).
-      val selectIndex = titles?.indexOfFirst { it == preferredTitle }
-        ?.takeIf { it >= 0 }
-        ?: langs?.indexOfFirst { it == preferred }?.takeIf { it >= 0 }
-        ?: 0
-      ioScope.launch {
-        audios.forEachIndexed { index, url ->
+    val name = fileName
+    val currentOriginalUrl = originalUrl
+    val audioUrls = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_URLS)
+    val audioTitles = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_TITLES)
+    val audioLangs = intent.getStringArrayExtra(HomeScreen.EXTRA_AUDIO_LANGS)
+    val captionUrls = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_URLS)
+    val captionTitles = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_TITLES)
+    val captionLangs = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_LANGS)
+    val preferred = intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_LANG)
+    val preferredTitle = intent.getStringExtra(HomeScreen.EXTRA_PREFERRED_AUDIO_TITLE)
+    val alreadyLoadedAudio = preloadedAudioUrl
+    val hasIntentSubs = intent.extras?.containsKey("subs") == true
+    ioScope.launch {
+      // Step A: immediately restore position, speed, delays, and any embedded tracks.
+      val savedState = loadVideoPlaybackState(
+        mediaTitle = name,
+        expectedIntent = intent,
+        restorePosition = !hasExplicitPosition,
+        restoreAudio = !hasExplicitAudioPref,
+      )
+      if (isShutdown() || playIntent !== intent) return@launch
+
+      // Step B: load extra audio/caption tracks & Wyzie subtitles AFTER playback started.
+      var addedExternalTracks = false
+      if (!audioUrls.isNullOrEmpty()) {
+        val selectIndex = if (hasExplicitAudioPref) {
+          audioTitles?.indexOfFirst { it == preferredTitle }
+            ?.takeIf { it >= 0 }
+            ?: audioLangs?.indexOfFirst { it == preferred }?.takeIf { it >= 0 }
+            ?: 0
+        } else {
+          0
+        }
+        audioUrls.forEachIndexed { index, url ->
           if (isShutdown() || playIntent !== intent) return@launch
+          if (url == alreadyLoadedAudio) return@forEachIndexed
+          val shouldSelect = alreadyLoadedAudio == null && index == selectIndex &&
+            (hasExplicitAudioPref || (savedState?.aid ?: -1) <= 0)
           mpv.command(
             "audio-add",
             url,
-            if (index == selectIndex) "select" else "auto",
-            titles?.getOrNull(index).orEmpty(),
-            langs?.getOrNull(index).orEmpty(),
+            if (shouldSelect) "select" else "auto",
+            audioTitles?.getOrNull(index).orEmpty(),
+            audioLangs?.getOrNull(index).orEmpty(),
           )
+          addedExternalTracks = true
         }
       }
-    }
-    intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_URLS)?.let { captions ->
-      val titles = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_TITLES)
-      val langs = intent.getStringArrayExtra(HomeScreen.EXTRA_CAPTION_LANGS)
-      ioScope.launch {
-        captions.forEachIndexed { index, url ->
+      if (!captionUrls.isNullOrEmpty()) {
+        captionUrls.forEachIndexed { index, url ->
           if (isShutdown() || playIntent !== intent) return@launch
           mpv.command(
             "sub-add",
             url,
             "auto",
-            titles?.getOrNull(index).orEmpty(),
-            langs?.getOrNull(index).orEmpty(),
+            captionTitles?.getOrNull(index).orEmpty(),
+            captionLangs?.getOrNull(index).orEmpty(),
           )
+          addedExternalTracks = true
         }
       }
-    }
-    // downloaded subtitle beside the video (or remembered from before) loads again on reopen;
-    // skipped when the picker already handed subtitles over in the intent extras
-    if (intent.extras?.containsKey("subs") != true) {
-      ioScope.launch {
-        if (!isShutdown() && playIntent === intent) playerManager.wyzie.autoLoadForCurrentVideo()
+      // Deferred enrichment: if a fast-start network stream had no tracks attached yet,
+      // fetch captions & dubs in the background without ever blocking the first frame.
+      if (currentOriginalUrl != null && needsYtDlp(currentOriginalUrl) &&
+        audioUrls.isNullOrEmpty() && captionUrls.isNullOrEmpty()
+      ) {
+        val enriched = YtDlpResolver().fetchMissingTracks(
+          this@MediaPlaybackService,
+          currentOriginalUrl,
+          maxHeight(this@MediaPlaybackService),
+        )
+        if (enriched != null && !isShutdown() && playIntent === intent) {
+          enriched.audioTracks.forEach { track ->
+            if (isShutdown() || playIntent !== intent) return@launch
+            if (track.url == alreadyLoadedAudio) return@forEach
+            mpv.command("audio-add", track.url, "auto", track.title, track.language)
+            addedExternalTracks = true
+          }
+          enriched.subtitles.forEach { track ->
+            if (isShutdown() || playIntent !== intent) return@launch
+            mpv.command("sub-add", track.url, "auto", track.title, track.language)
+            addedExternalTracks = true
+          }
+        }
       }
-    }
-    val name = fileName
-    ioScope.launch {
-      loadVideoPlaybackState(
-        mediaTitle = name,
-        expectedIntent = intent,
-        restorePosition = !hasExplicitPosition,
-        restoreAudio = !hasAudioUrls,
-      )
+      // Downloaded subtitle beside the video (or remembered from before) loads again on reopen;
+      // skipped when the picker already handed subtitles over in the intent extras.
+      if (!hasIntentSubs) {
+        if (!isShutdown() && playIntent === intent) {
+          val allowAutoSelect = savedState == null || savedState.sid < 0
+          playerManager.wyzie.autoLoadForCurrentVideo(selectIfLoaded = allowAutoSelect)
+          addedExternalTracks = true
+        }
+      }
+      // Re-apply saved primary/secondary subtitle tracks and audio track once all
+      // deferred/external tracks have finished registering in mpv.
+      if (addedExternalTracks && savedState != null && !userModifiedTracks &&
+        !isShutdown() && playIntent === intent
+      ) {
+        applySavedTracks(savedState, restoreAudio = !hasExplicitAudioPref)
+      }
     }
   }
 
@@ -739,8 +815,21 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     }
   }
 
-  private fun trackIdOrDefault(property: String, default: Int = -1): Int =
-    mpv.getPropertyString(property)?.toIntOrNull() ?: default
+  // -1 = unset (use mpv default), 0 = explicitly Off ("no"), >0 = track id.
+  private fun trackIdOrDefault(property: String, default: Int = -1): Int {
+    val raw = mpv.getPropertyString(property) ?: return default
+    return if (raw == "no") 0 else raw.toIntOrNull() ?: default
+  }
+
+  private fun scheduleSaveState() {
+    if (!fileLoaded || isRestoringState || isShutdown() || fileName.isBlank()) return
+    userModifiedTracks = true
+    saveDebounceJob?.cancel()
+    saveDebounceJob = scope.launch {
+      delay(300)
+      if (!isRestoringState && !isShutdown() && fileLoaded) saveState()
+    }
+  }
 
   fun saveState() {
     val name = fileName
@@ -784,38 +873,59 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     }
   }
 
-  private fun delayMs(property: String): Int = ((mpv.prop[property] ?: 0.0) * 1000).toInt()
+  private fun delayMs(property: String): Int = ((mpv.prop[property] ?: 0.0) * 1000.0).roundToInt()
+
+  private fun applySavedTracks(state: PlaybackStateEntity, restoreAudio: Boolean) {
+    isRestoringState = true
+    try {
+      // -1: no track choice was saved. 0: explicitly turned Off. Audio is never restored to "off".
+      when {
+        state.sid == 0 -> mpv.prop("sid", false)
+        state.sid > 0 -> mpv.prop("sid", state.sid)
+      }
+      when {
+        state.secondarySid == 0 -> mpv.prop("secondary-sid", false)
+        state.secondarySid > 0 -> mpv.prop("secondary-sid", state.secondarySid)
+      }
+      if (restoreAudio && state.aid > 0) mpv.prop("aid", state.aid)
+    } finally {
+      isRestoringState = false
+    }
+  }
 
   private suspend fun loadVideoPlaybackState(
     mediaTitle: String,
     expectedIntent: Intent,
     restorePosition: Boolean,
     restoreAudio: Boolean,
-  ) {
-    if (mediaTitle.isBlank()) return
+  ): PlaybackStateEntity? {
+    if (mediaTitle.isBlank()) return null
     val state = playbackStateRepository.getVideoDataByTitle(mediaTitle)
-    if (isShutdown() || playIntent !== expectedIntent) return
+    if (isShutdown() || playIntent !== expectedIntent) return null
     val getDelay: (Int, Int?) -> Double = { preferenceDelay, stateDelay ->
       (stateDelay ?: preferenceDelay) / 1000.0
     }
     val subDelay = getDelay(subtitlesPreferences.defaultSubDelay.get(), state?.subDelay)
     val secondarySubDelay = getDelay(subtitlesPreferences.defaultSecondarySubDelay.get(), state?.secondarySubDelay)
     val audioDelay = getDelay(audioPreferences.defaultAudioDelay.get(), state?.audioDelay)
-    state?.let {
-      // -1: no track choice was saved. Audio is never restored to "off".
-      if (it.sid >= 0) mpv.prop("sid", it.sid)
-      if (it.secondarySid >= 0) mpv.prop("secondary-sid", it.secondarySid)
-      if (restoreAudio && it.aid > 0) mpv.prop("aid", it.aid)
-      mpv.prop("sub-delay", subDelay)
-      mpv.prop("secondary-sub-delay", secondarySubDelay)
-      if (it.playbackSpeed > 0.0) mpv.prop("speed", it.playbackSpeed)
-      mpv.prop("audio-delay", audioDelay)
+    isRestoringState = true
+    try {
+      state?.let {
+        applySavedTracks(it, restoreAudio)
+        mpv.prop("sub-delay", subDelay)
+        mpv.prop("secondary-sub-delay", secondarySubDelay)
+        if (it.playbackSpeed > 0.0) mpv.prop("speed", it.playbackSpeed)
+        mpv.prop("audio-delay", audioDelay)
+      }
+      if (restorePosition && playerPreferences.savePositionOnQuit.get()) {
+        state?.lastPosition?.let { if (it > 0) mpv.prop("time-pos", it) }
+      }
+      val subSpeed = state?.subSpeed?.takeIf { it > 0.0 } ?: subtitlesPreferences.defaultSubSpeed.get().toDouble()
+      mpv.prop("sub-speed", subSpeed)
+    } finally {
+      isRestoringState = false
     }
-    if (restorePosition && playerPreferences.savePositionOnQuit.get()) {
-      state?.lastPosition?.let { if (it > 0) mpv.prop("time-pos", it) }
-    }
-    val subSpeed = state?.subSpeed?.takeIf { it > 0.0 } ?: subtitlesPreferences.defaultSubSpeed.get().toDouble()
-    mpv.prop("sub-speed", subSpeed)
+    return state
   }
 
   private var isDucked = false

@@ -308,8 +308,8 @@ def main():
     )
     check_no_overflow("home-media")
 
-    # Long-press menu (no three-dot buttons): menu opens, delete asks
-    # for confirmation, Cancel keeps the file.
+    # Long-press enters multi-select mode with contextual top bar:
+    # count, Select all, Share, Delete, More options (single-file Rename/File info), Cancel.
     tree = dump("home-media")
     node = find(tree, text="sample-video.mp4")
     if node is not None:
@@ -317,18 +317,26 @@ def main():
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
         adb("shell", "input", "swipe", str(cx), str(cy), str(cx), str(cy), "1500")
         time.sleep(2)
-        tree = dump("home-long-press-menu")
+        tree = dump("home-multiselect")
         record(
-            "long-press menu opens",
-            find(tree, text="File info") is not None
-            and find(tree, text="Delete") is not None
-            and find(tree, text="Mark as watched", contains=True) is not None,
+            "multi-select mode opens",
+            find(tree, text="1 selected") is not None
+            and find(tree, desc="Select all") is not None
+            and find(tree, desc="Share selected") is not None
+            and find(tree, desc="Delete selected") is not None
+            and find(tree, desc="Cancel selection") is not None,
         )
-        if tap_text("home-long-press-menu", "Delete", wait=2):
-            # One confirmation only (v1.1.9): adb-seeded files are not
-            # owned by the app, so Android shows its own consent dialog
-            # and the app dialog is skipped. Accept either dialog, then
-            # Cancel it and verify the real file is still in storage.
+        # Single-file overflow menu still exposes File info, Mark as watched, and Rename.
+        if tap_desc("home-multiselect", "More options", wait=2):
+            menu_tree = dump("home-multiselect-menu")
+            record(
+                "single-file overflow menu opens",
+                find(menu_tree, text="File info") is not None
+                and find(menu_tree, text="Rename") is not None
+                and find(menu_tree, text="Mark as watched", contains=True) is not None,
+            )
+            back(2)
+        if tap_desc("home-multiselect", "Delete selected", wait=2):
             time.sleep(2)
             tree = dump("home-delete-confirm")
             app_dialog = find(tree, text="Permanently delete?") is not None
@@ -361,33 +369,45 @@ def main():
                 and find(dump("home-media"), text="sample-video.mp4") is not None,
                 f"ls_rc={ls.returncode}",
             )
+        # Exit selection mode cleanly if still active.
+        cancel_sel = find(dump("home-media"), desc="Cancel selection")
+        if cancel_sel is not None:
+            tap_node(cancel_sel)
+            time.sleep(1)
     else:
-        record("long-press menu opens", False, "sample video not found")
+        record("multi-select mode opens", False, "sample video not found")
 
-    # Real permanent delete: copy the sample, delete the copy through
-    # the long-press menu, assert it is gone from MediaStore/storage.
+    # Real permanent BATCH delete: copy two samples, select both, delete both
+    # in one confirmation, and verify both are gone from MediaStore and storage.
     adb("shell", "cp", "/sdcard/Movies/sample-video.mp4",
-        "/sdcard/Movies/sample-delete.mp4")
-    scan_media("/sdcard/Movies/sample-delete.mp4")
-    # Home list loads on start/resume, so relaunch to pick up the copy.
+        "/sdcard/Movies/sample-delete-1.mp4")
+    adb("shell", "cp", "/sdcard/Movies/sample-video.mp4",
+        "/sdcard/Movies/sample-delete-2.mp4")
+    scan_media("/sdcard/Movies/sample-delete-1.mp4")
+    scan_media("/sdcard/Movies/sample-delete-2.mp4")
     adb("shell", "am", "force-stop", PKG)
     time.sleep(2)
     adb("shell", "am", "start", "-n", f"{PKG}/live.mehiz.mpvkt.MainActivity")
     time.sleep(5)
-    if wait_text("home-delete-copy", "sample-delete.mp4"):
+    dismiss_anr("copy-anr")
+    if wait_text("home-delete-copy", "sample-delete-1.mp4") and wait_text("home-delete-copy", "sample-delete-2.mp4"):
         tree = dump("home-delete-copy")
-        node = find(tree, text="sample-delete.mp4")
-        if node is not None:
-            x1, y1, x2, y2 = bounds(node)
+        node1 = find(tree, text="sample-delete-1.mp4")
+        if node1 is not None:
+            x1, y1, x2, y2 = bounds(node1)
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
             adb("shell", "input", "swipe", str(cx), str(cy), str(cx), str(cy), "1500")
             time.sleep(2)
-            if tap_text("home-delete-menu", "Delete", wait=2):
-                # Whichever single confirmation appears (app dialog or
-                # Android consent), confirm it. The consent dialog can
-                # take a moment to render, so poll for its button.
+            tree = dump("home-batch-1")
+            node2 = find(tree, text="sample-delete-2.mp4")
+            if node2 is not None:
+                tap_node(node2)
+                time.sleep(1)
+            tree = dump("home-batch-2")
+            record("batch selection shows 2 selected", find(tree, text="2 selected") is not None)
+            if tap_desc("home-batch-2", "Delete selected", wait=2):
                 time.sleep(2)
-                for attempt in range(4):
+                for attempt in range(5):
                     tree = dump(f"home-delete-confirm2-{attempt + 1}")
                     node = None
                     for label in ("Delete", "Allow", "ALLOW", "OK"):
@@ -398,18 +418,23 @@ def main():
                         break
                     tap_node(node)
                     time.sleep(3)
-                    if adb("shell", "ls",
-                           "/sdcard/Movies/sample-delete.mp4").returncode != 0:
+                    rc1 = adb("shell", "ls", "/sdcard/Movies/sample-delete-1.mp4").returncode
+                    rc2 = adb("shell", "ls", "/sdcard/Movies/sample-delete-2.mp4").returncode
+                    if rc1 != 0 and rc2 != 0:
                         break
-                gone_grid = find(dump("home-after-delete"),
-                                 text="sample-delete.mp4") is None
-                ls = adb("shell", "ls", "/sdcard/Movies/sample-delete.mp4")
-                record("permanent delete removes file from storage",
-                       gone_grid and ls.returncode != 0,
-                       f"grid_gone={gone_grid} ls_rc={ls.returncode}")
+                after_tree = dump("home-after-delete")
+                gone_grid = (
+                    find(after_tree, text="sample-delete-1.mp4") is None
+                    and find(after_tree, text="sample-delete-2.mp4") is None
+                )
+                rc1 = adb("shell", "ls", "/sdcard/Movies/sample-delete-1.mp4").returncode
+                rc2 = adb("shell", "ls", "/sdcard/Movies/sample-delete-2.mp4").returncode
+                record("permanent batch delete removes both files",
+                       gone_grid and rc1 != 0 and rc2 != 0,
+                       f"grid_gone={gone_grid} rc1={rc1} rc2={rc2}")
     else:
-        record("permanent delete removes file from storage", False,
-               "seeded copy never appeared")
+        record("permanent batch delete removes both files", False,
+               "seeded copies never appeared")
 
     # Layout toggle: grid -> list, persists across restart, back to grid.
     if tap_desc("home-media", "Switch to list view", wait=2):

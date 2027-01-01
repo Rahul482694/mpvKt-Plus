@@ -91,9 +91,9 @@ class TracksState(private val mpv: MPV, private val context: Context, json: Json
     mpv.command("sub-add", path, "cached")
   }
 
-  /** Loads a subtitle that already sits on disk (a downloaded one) and selects it. */
-  fun addSubtitleFile(path: String) {
-    mpv.command("sub-add", path, "select")
+  /** Loads a subtitle that already sits on disk (a downloaded one). */
+  fun addSubtitleFile(path: String, select: Boolean = true) {
+    mpv.command("sub-add", path, if (select) "select" else "auto")
   }
 
   fun addAudio(uri: Uri) {

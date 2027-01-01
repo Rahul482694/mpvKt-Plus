@@ -7,11 +7,14 @@ import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -320,6 +323,23 @@ private const val RESOLVE_CACHE_KEY = "resolve_cache_v3"
 private const val RESOLVE_CACHE_TTL_MS = 4L * 60 * 60 * 1000
 private const val RESOLVE_CACHE_MAX_ENTRIES = 25
 
+private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val inFlightLock = Any()
+private class InFlightResolve(
+  val deferred: Deferred<ResolvedStream>,
+  val resolver: YtDlpResolver,
+  @Volatile var lastStatus: String = "Resolving…",
+)
+private val inFlightResolves = mutableMapOf<String, InFlightResolve>()
+private val memoryResolveCache = object : LinkedHashMap<String, Pair<Long, ResolvedStream>>(
+  RESOLVE_CACHE_MAX_ENTRIES,
+  0.75f,
+  true,
+) {
+  override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, ResolvedStream>>?): Boolean =
+    size > RESOLVE_CACHE_MAX_ENTRIES
+}
+
 private fun cacheKey(height: Int, url: String) = "$height|$url"
 
 /** Signed addresses (YouTube) carry their own expiry time in seconds. */
@@ -343,9 +363,16 @@ private fun writeCache(context: Context, all: JSONObject) {
 }
 
 private fun cachedStream(context: Context, url: String, height: Int): ResolvedStream? = synchronized(resolveCacheLock) {
+  val key = cacheKey(height, url)
+  val now = System.currentTimeMillis()
+  memoryResolveCache[key]?.let { (expires, stream) ->
+    if (now < expires) return@synchronized stream
+    memoryResolveCache.remove(key)
+  }
   try {
-    val entry = readCache(context).optJSONObject(cacheKey(height, url))
-    if (entry == null || System.currentTimeMillis() >= entry.optLong("expires")) {
+    val entry = readCache(context).optJSONObject(key)
+    val expires = entry?.optLong("expires") ?: 0L
+    if (entry == null || now >= expires) {
       null
     } else {
       val headers = entry.optJSONObject("headers")?.let { h ->
@@ -372,7 +399,7 @@ private fun cachedStream(context: Context, url: String, height: Int): ResolvedSt
           }
         }
       }
-      ResolvedStream(
+      val resolved = ResolvedStream(
         entry.getString("stream"),
         entry.optString("title").ifBlank { null },
         headers,
@@ -383,6 +410,8 @@ private fun cachedStream(context: Context, url: String, height: Int): ResolvedSt
         entry.optJSONArray("heights")?.let { a -> (0 until a.length()).map { a.getInt(it) } }
           ?: emptyList(),
       )
+      memoryResolveCache[key] = expires to resolved
+      resolved
     }
   } catch (_: Exception) {
     null
@@ -393,10 +422,12 @@ private fun cacheStream(context: Context, url: String, height: Int, resolved: Re
   try {
     val all = readCache(context)
     val now = System.currentTimeMillis()
+    val expires = expiryOf(resolved.streamUrl, now)
     all.keys().asSequence().toList().forEach { key ->
       if (now >= (all.optJSONObject(key)?.optLong("expires") ?: 0L)) all.remove(key)
     }
     val keyToPut = cacheKey(height, url)
+    memoryResolveCache[keyToPut] = expires to resolved
     all.remove(keyToPut)
     val overflow = all.length() - (RESOLVE_CACHE_MAX_ENTRIES - 1)
     if (overflow > 0) {
@@ -408,7 +439,7 @@ private fun cacheStream(context: Context, url: String, height: Int, resolved: Re
     all.put(
       keyToPut,
       JSONObject()
-        .put("expires", expiryOf(resolved.streamUrl, now))
+        .put("expires", expires)
         .put("stream", resolved.streamUrl)
         .put("title", resolved.title ?: "")
         .put("audio", resolved.audioUrl ?: "")
@@ -450,6 +481,9 @@ private fun cacheStream(context: Context, url: String, height: Int, resolved: Re
 
 /** Forget a link's stream address, e.g. after it failed to play. */
 internal fun forgetStream(context: Context, url: String) = synchronized(resolveCacheLock) {
+  memoryResolveCache.keys.toList()
+    .filter { it.substringAfter('|') == url }
+    .forEach { memoryResolveCache.remove(it) }
   val all = readCache(context)
   all.keys().asSequence().toList()
     .filter { it.substringAfter('|') == url }
@@ -458,7 +492,39 @@ internal fun forgetStream(context: Context, url: String) = synchronized(resolveC
 }
 
 internal fun clearStreamCache(context: Context) = synchronized(resolveCacheLock) {
+  memoryResolveCache.clear()
   writeCache(context, JSONObject())
+}
+
+/** Warm up a link's resolve in the background so tapping Open starts immediately. */
+internal fun prefetchStream(
+  context: Context,
+  url: String,
+  maxHeightOverride: Int? = null,
+) {
+  val app = context.applicationContext
+  val lower = url.trim().lowercase()
+  if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+  val height = maxHeightOverride ?: maxHeight(app)
+  val key = cacheKey(height, url)
+  if (cachedStream(app, url, height) != null) return
+  synchronized(inFlightLock) {
+    if (inFlightResolves[key]?.deferred?.isActive == true) return
+    val resolver = YtDlpResolver()
+    lateinit var entry: InFlightResolve
+    val deferred = prefetchScope.async {
+      resolver.resolveDirect(app, url, height) { status ->
+        entry.lastStatus = status
+      }
+    }
+    entry = InFlightResolve(deferred, resolver)
+    inFlightResolves[key] = entry
+    deferred.invokeOnCompletion {
+      synchronized(inFlightLock) {
+        if (inFlightResolves[key] === entry) inFlightResolves.remove(key)
+      }
+    }
+  }
 }
 
 /** Warm up on app start: unpack Python once and update yt-dlp if it is old. */
@@ -507,8 +573,10 @@ internal suspend fun ytDlpUpdateNow(context: Context): String {
  */
 internal class YtDlpResolver {
   @Volatile private var processId: String? = null
+  @Volatile private var activeDelegate: YtDlpResolver? = null
 
   fun cancel() {
+    activeDelegate?.cancel()
     processId?.let(::destroy)
   }
 
@@ -520,6 +588,17 @@ internal class YtDlpResolver {
     }
   }
 
+  /** Background track enrichment after playback has already started. Never throws. */
+  suspend fun fetchMissingTracks(
+    context: Context,
+    url: String,
+    height: Int,
+  ): ResolvedStream? = runCatching {
+    cachedStream(context, url, height)?.takeIf {
+      it.audioTracks.isNotEmpty() || it.subtitles.isNotEmpty()
+    } ?: resolve(context, url, maxHeightOverride = height)
+  }.getOrNull()
+
   suspend fun resolve(
     context: Context,
     url: String,
@@ -527,6 +606,33 @@ internal class YtDlpResolver {
     onStatus: (String) -> Unit = {},
   ): ResolvedStream {
     val height = maxHeightOverride ?: maxHeight(context)
+    cachedStream(context, url, height)?.let { return it }
+    val key = cacheKey(height, url)
+    val existing = synchronized(inFlightLock) {
+      inFlightResolves[key]?.takeIf { it.deferred.isActive }
+    }
+    if (existing != null) {
+      onStatus(existing.lastStatus)
+      activeDelegate = existing.resolver
+      return try {
+        existing.deferred.await()
+      } finally {
+        if (activeDelegate === existing.resolver) activeDelegate = null
+      }
+    }
+    return try {
+      resolveDirect(context.applicationContext, url, height, onStatus)
+    } finally {
+      activeDelegate = null
+    }
+  }
+
+  internal suspend fun resolveDirect(
+    context: Context,
+    url: String,
+    height: Int,
+    onStatus: (String) -> Unit = {},
+  ): ResolvedStream {
     cachedStream(context, url, height)?.let { return it }
 
     var nativeError: Throwable? = null
@@ -625,10 +731,11 @@ internal class YtDlpResolver {
   private fun execute(context: Context, url: String, id: String, height: Int): ResolvedStream {
     val request = YoutubeDLRequest(url)
       .addOption("--no-playlist")
-      .addOption("--playlist-items", "1:5")
+      .addOption("--playlist-items", "1")
+      .addOption("--no-check-formats")
       .addOption("--no-warnings")
       .addOption("--socket-timeout", "15")
-      .addOption("--retries", "2")
+      .addOption("--retries", "1")
       .addOption("-f", "bv+ba/b/bv")
       // "res" is the shorter side, so vertical videos are handled too.
       // H.264 is preferred because older phones decode it in hardware.

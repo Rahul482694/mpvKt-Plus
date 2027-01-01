@@ -2,6 +2,7 @@ package live.mehiz.mpvkt.ui.home
 
 import android.Manifest
 import android.app.RecoverableSecurityException
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
@@ -14,11 +15,13 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Size
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material.icons.filled.ViewModule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,11 +93,31 @@ import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.database.entities.PlaybackStateEntity
 import live.mehiz.mpvkt.ui.theme.spacing
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.lang.Long.signum
 import java.text.StringCharacterIterator
 import kotlin.math.abs
 import kotlin.math.min
+
+internal data class MediaSelectionBarState(
+  val count: Int,
+  val allSelected: Boolean,
+  val canRename: Boolean,
+  val isSingleWatched: Boolean,
+  val onCancel: () -> Unit,
+  val onToggleSelectAll: () -> Unit,
+  val onShare: () -> Unit,
+  val onDelete: () -> Unit,
+  val onRename: () -> Unit,
+  val onPlay: () -> Unit,
+  val onPlayFromStart: (() -> Unit)?,
+  val onMarkWatched: () -> Unit,
+  val onMarkUnwatched: () -> Unit,
+  val onFileInfo: () -> Unit,
+  val onAllowAllFiles: (() -> Unit)?,
+)
 
 internal data class MediaLibraryItem(
   val uri: Uri,
@@ -147,7 +171,10 @@ private fun hasMediaPermission(context: Context): Boolean {
 }
 
 @Composable
-internal fun MediaLibrary(modifier: Modifier = Modifier) {
+internal fun MediaLibrary(
+  modifier: Modifier = Modifier,
+  onSelectionBarChange: (MediaSelectionBarState?) -> Unit = {},
+) {
   val context = LocalContext.current
   var state by remember { mutableStateOf<MediaLibraryState>(MediaLibraryState.Loading) }
   var refreshKey by remember { mutableIntStateOf(0) }
@@ -162,9 +189,11 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       ) HomeLayout.List else HomeLayout.Grid,
     )
   }
-  var menuItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
+  var selectedUriList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+  val selectedUris = selectedUriList.toSet()
   var infoItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
-  var deleteItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
+  var batchDeleteConfirmItems by remember { mutableStateOf<List<MediaLibraryItem>?>(null) }
+  var batchDeleteReport by remember { mutableStateOf<String?>(null) }
   var renameItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
   var renameText by remember { mutableStateOf("") }
   var pendingRenameUri by rememberSaveable { mutableStateOf<String?>(null) }
@@ -189,28 +218,85 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     )
     return item to newName
   }
-  // Pending consent delete, saveable so rotation/process death on the
-  // consent dialog cannot lose it: on Android 10 consent only grants
-  // permission, and with the item lost the granted delete never ran.
-  var pendingUri by rememberSaveable { mutableStateOf<String?>(null) }
-  var pendingName by rememberSaveable { mutableStateOf<String?>(null) }
-  var pendingSize by rememberSaveable { mutableStateOf(0L) }
-  var pendingPath by rememberSaveable { mutableStateOf<String?>(null) }
-  var pendingPathReal by rememberSaveable { mutableStateOf(false) }
-  fun setPendingDelete(item: MediaLibraryItem?) {
-    pendingUri = item?.uri?.toString()
-    pendingName = item?.name
-    pendingSize = item?.size ?: 0L
-    pendingPath = item?.filePath
-    pendingPathReal = item?.pathIsReal ?: false
+  // Saveable batch delete queue so rotation or process death during an
+  // Android 10/11+ consent dialog never loses remaining items or results.
+  var pendingBatchItemsJson by rememberSaveable { mutableStateOf("") }
+  var pendingBatchCurrentJson by rememberSaveable { mutableStateOf("") }
+  var pendingBatchVerifyJson by rememberSaveable { mutableStateOf("") }
+  var pendingBatchFailedJson by rememberSaveable { mutableStateOf("") }
+  var pendingBatchCancelledCount by rememberSaveable { mutableIntStateOf(0) }
+  var pendingBatchIsSystem by rememberSaveable { mutableStateOf(false) }
+  var pendingBatchWaitingWrite by rememberSaveable { mutableStateOf(false) }
+  fun clearBatchState() {
+    pendingBatchItemsJson = ""
+    pendingBatchCurrentJson = ""
+    pendingBatchVerifyJson = ""
+    pendingBatchFailedJson = ""
+    pendingBatchCancelledCount = 0
+    pendingBatchIsSystem = false
+    pendingBatchWaitingWrite = false
   }
-  fun pendingDeleteItem(): MediaLibraryItem? {
-    val uri = pendingUri ?: return null
-    return MediaLibraryItem(
-      uri = Uri.parse(uri), name = pendingName ?: "", size = pendingSize,
-      dateModified = 0, duration = null, isVideo = true,
-      filePath = pendingPath, pathIsReal = pendingPathReal,
-    )
+  fun serializeItems(items: List<MediaLibraryItem>): String =
+    JSONArray().apply {
+      items.forEach { item ->
+        put(
+          JSONObject()
+            .put("uri", item.uri.toString())
+            .put("name", item.name)
+            .put("size", item.size)
+            .put("path", item.filePath ?: "")
+            .put("real", item.pathIsReal),
+        )
+      }
+    }.toString()
+  fun deserializeItems(raw: String): List<MediaLibraryItem> {
+    if (raw.isBlank()) return emptyList()
+    return try {
+      val array = JSONArray(raw)
+      (0 until array.length()).mapNotNull { i ->
+        val obj = array.optJSONObject(i) ?: return@mapNotNull null
+        val uri = obj.optString("uri").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        MediaLibraryItem(
+          uri = Uri.parse(uri),
+          name = obj.optString("name"),
+          size = obj.optLong("size", 0L),
+          dateModified = 0L,
+          duration = null,
+          isVideo = true,
+          filePath = obj.optString("path").ifBlank { null },
+          pathIsReal = obj.optBoolean("real", false),
+        )
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+  fun serializeFailures(items: List<Pair<String, String>>): String =
+    JSONArray().apply {
+      items.forEach { (name, reason) ->
+        put(JSONObject().put("name", name).put("reason", reason))
+      }
+    }.toString()
+  fun deserializeFailures(raw: String): List<Pair<String, String>> {
+    if (raw.isBlank()) return emptyList()
+    return try {
+      val array = JSONArray(raw)
+      (0 until array.length()).mapNotNull { i ->
+        val obj = array.optJSONObject(i) ?: return@mapNotNull null
+        val name = obj.optString("name").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        name to obj.optString("reason")
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+  fun appendVerifyItem(item: MediaLibraryItem) {
+    val updated = deserializeItems(pendingBatchVerifyJson) + item
+    pendingBatchVerifyJson = serializeItems(updated)
+  }
+  fun appendFailure(name: String, reason: String) {
+    val updated = deserializeFailures(pendingBatchFailedJson) + (name to reason)
+    pendingBatchFailedJson = serializeFailures(updated)
   }
   fun deleteLog(stage: String, item: MediaLibraryItem?, detail: String) {
     android.util.Log.i(
@@ -258,67 +344,117 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
   }
 
-  fun afterDelete(item: MediaLibraryItem, diag: String = "") {
+  fun finishBatchVerify(
+    toVerify: List<MediaLibraryItem>,
+    preFailed: List<Pair<String, String>>,
+    cancelledCount: Int,
+  ) {
+    clearBatchState()
+    selectedUriList = emptyList()
     scope.launch {
-      // MediaStore can lag behind the consent result, and deleting a
-      // multi-GB file on slow storage takes longer than a fixed 1.5 s.
-      val gone = withContext(Dispatchers.IO) {
-        val maxTries = if (item.size > 500_000_000L) 20 else 10
+      val (deleted, verifyFailed) = withContext(Dispatchers.IO) {
+        val goneList = mutableListOf<MediaLibraryItem>()
+        val failedList = mutableListOf<Pair<String, String>>()
+        val remaining = toVerify.toMutableList()
+        val maxTries = if (toVerify.any { it.size > 500_000_000L }) 20 else 10
         var tries = 0
-        while (!isGone(item) && tries < maxTries) {
-          kotlinx.coroutines.delay(500)
+        while (remaining.isNotEmpty() && tries <= maxTries) {
+          val iter = remaining.iterator()
+          while (iter.hasNext()) {
+            val item = iter.next()
+            if (isGone(item)) {
+              goneList += item
+              iter.remove()
+            }
+          }
+          if (remaining.isNotEmpty() && tries < maxTries) {
+            kotlinx.coroutines.delay(500)
+          }
           tries++
         }
-        isGone(item)
-      }
-      deleteLog(
-        "verify", item,
-        "gone=$gone rowGone=${withContext(Dispatchers.IO) { rowGone(item) }} " +
-          "fileExists=${realFile(item)?.exists()} $diag",
-      )
-      if (gone) {
-        withContext(Dispatchers.IO) {
+        remaining.forEach { item ->
+          val rGone = rowGone(item)
+          val fExists = realFile(item)?.exists() == true
+          val reason = when {
+            rGone && fExists -> "library entry removed, file still in storage"
+            fExists -> "file still in storage"
+            else -> "not removed from MediaStore"
+          }
+          deleteLog("verify", item, "gone=false rowGone=$rGone fileExists=$fExists")
+          failedList += item.name to reason
+        }
+        goneList.forEach { item ->
+          deleteLog("verify", item, "gone=true rowGone=true fileExists=false")
           App.graph.playbackStateRepository.deleteByTitle(item.name)
-          // Clear any saved link pointing at this exact file URI.
           NetworkHistory.list(context)
             .filter { it.url == item.uri.toString() }
             .forEach { NetworkHistory.remove(context, it.url) }
         }
-        toast("Permanently deleted, ${item.size.asHumanReadableByteCountBin()} freed")
-      } else if (withContext(Dispatchers.IO) { rowGone(item) } &&
-        realFile(item)?.exists() == true
-      ) {
-        // Row deleted, real file remains: say so distinctly instead of
-        // a generic failure, and log the stage that left it behind.
-        toast("Library entry removed, but the file is still in storage.")
-      } else {
-        toast("Not deleted: file is still in storage.")
+        goneList to failedList
+      }
+      val allFailed = preFailed + verifyFailed
+      val freed = deleted.sumOf { it.size }
+      val totalAttempted = deleted.size + allFailed.size + cancelledCount
+      when {
+        allFailed.isEmpty() && cancelledCount == 0 && deleted.size == 1 ->
+          toast("Permanently deleted, ${freed.asHumanReadableByteCountBin()} freed")
+        allFailed.isEmpty() && cancelledCount == 0 && deleted.isNotEmpty() ->
+          toast("Deleted ${deleted.size} files, ${freed.asHumanReadableByteCountBin()} freed")
+        deleted.isEmpty() && allFailed.isEmpty() && cancelledCount > 0 ->
+          toast(
+            if (cancelledCount == 1) "Delete cancelled: file kept in storage"
+            else "Delete cancelled: $cancelledCount files kept in storage",
+          )
+        allFailed.isNotEmpty() -> {
+          val preview = allFailed.take(6).joinToString("\n") { (n, r) -> "• $n ($r)" }
+          val more = if (allFailed.size > 6) "\n…and ${allFailed.size - 6} more." else ""
+          val header = buildString {
+            append("Deleted ${deleted.size} of $totalAttempted")
+            if (deleted.isNotEmpty()) append(" (${freed.asHumanReadableByteCountBin()} freed)")
+            append(".")
+            if (cancelledCount > 0) append(" Cancelled: $cancelledCount.")
+            append("\nCould not delete ${allFailed.size}:\n")
+            append(preview)
+            append(more)
+          }
+          batchDeleteReport = header
+        }
+        else ->
+          toast(
+            "Deleted ${deleted.size} of $totalAttempted (${freed.asHumanReadableByteCountBin()} freed). " +
+              "Cancelled: $cancelledCount.",
+          )
       }
       refreshKey++
     }
   }
 
-  fun setPosition(item: MediaLibraryItem, seconds: Int?, after: () -> Unit = {}) {
+  fun setPositionBatch(items: List<MediaLibraryItem>, seconds: Int?, after: () -> Unit = {}) {
     scope.launch {
       withContext(Dispatchers.IO) {
         val repo = App.graph.playbackStateRepository
-        if (seconds == null) {
-          repo.deleteByTitle(item.name)
-        } else {
-          val old = repo.getVideoDataByTitle(item.name)
-          repo.upsert(
-            old?.copy(lastPosition = seconds) ?: PlaybackStateEntity(
-              mediaTitle = item.name, lastPosition = seconds, playbackSpeed = 1.0,
-              sid = -1, subDelay = 0, subSpeed = 1.0, secondarySid = -1,
-              secondarySubDelay = 0, aid = -1, audioDelay = 0,
-            ),
-          )
+        items.forEach { item ->
+          if (seconds == null) {
+            repo.deleteByTitle(item.name)
+          } else {
+            val old = repo.getVideoDataByTitle(item.name)
+            repo.upsert(
+              old?.copy(lastPosition = seconds) ?: PlaybackStateEntity(
+                mediaTitle = item.name, lastPosition = seconds, playbackSpeed = 1.0,
+                sid = -1, subDelay = 0, subSpeed = 1.0, secondarySid = -1,
+                secondarySubDelay = 0, aid = -1, audioDelay = 0,
+              ),
+            )
+          }
         }
       }
       refreshKey++
       after()
     }
   }
+
+  fun setPosition(item: MediaLibraryItem, seconds: Int?, after: () -> Unit = {}) =
+    setPositionBatch(listOf(item), seconds, after)
 
   fun hasWritePermission(): Boolean =
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ||
@@ -498,78 +634,99 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
   }
 
-  var doDelete: (MediaLibraryItem) -> Unit = {}
+  var executeBatchDelete: (List<MediaLibraryItem>) -> Unit = {}
+  var processNextBatchItem: () -> Unit = {}
 
   val deleteLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.StartIntentSenderForResult(),
   ) { result ->
-    val item = pendingDeleteItem()
-    setPendingDelete(null)
-    deleteLog("consent-result", item, "resultCode=${result.resultCode}")
-    if (item != null) {
+    val wasSystemBatch = pendingBatchIsSystem
+    if (wasSystemBatch) {
+      val batch = deserializeItems(pendingBatchItemsJson)
+      deleteLog("consent-result", batch.firstOrNull(), "systemBatch=${batch.size} resultCode=${result.resultCode}")
+      if (result.resultCode == android.app.Activity.RESULT_OK) {
+        finishBatchVerify(batch, emptyList(), cancelledCount = 0)
+      } else {
+        clearBatchState()
+        toast(
+          if (batch.size == 1) "Delete cancelled: file kept in storage"
+          else "Delete cancelled: ${batch.size} files kept in storage",
+        )
+        refreshKey++
+      }
+      return@rememberLauncherForActivityResult
+    }
+    // Android 10 per-file consent continuation inside a batch.
+    val current = deserializeItems(pendingBatchCurrentJson).firstOrNull()
+    pendingBatchCurrentJson = ""
+    deleteLog("consent-result", current, "resultCode=${result.resultCode}")
+    if (current != null) {
       if (result.resultCode == android.app.Activity.RESULT_OK) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          // createDeleteRequest already deleted it; verify only. Never
-          // re-delete or File.delete a possibly stale/fabricated path.
-          afterDelete(item, "stage=system-delete result=ok")
+          appendVerifyItem(current)
+          processNextBatchItem()
         } else {
-          // Android 10 consent grants permission for this URI. Try real
-          // file first, then allow MediaStore row delete so MediaProvider
-          // can unlink the backing file under scoped storage.
+          // Android 10 consent grants permission for this URI. Try real file first,
+          // then allow MediaStore row delete so MediaProvider can unlink it under scoped storage.
           scope.launch {
-            val diag = withContext(Dispatchers.IO) {
+            val err = withContext(Dispatchers.IO) {
               try {
-                deleteFileAndRow(item, "post-consent", allowRowDeleteIfFileRemains = true)
+                deleteFileAndRow(current, "post-consent", allowRowDeleteIfFileRemains = true)
+                null
               } catch (e: Exception) {
-                "stage=post-consent error=${e.javaClass.simpleName}:${e.message}"
+                "${e.javaClass.simpleName}: ${e.message}"
               }
             }
-            afterDelete(item, diag)
+            if (err != null) {
+              appendFailure(current.name, err)
+            } else {
+              appendVerifyItem(current)
+            }
+            processNextBatchItem()
           }
         }
       } else {
-        toast("Delete cancelled: file kept in storage")
-        refreshKey++
+        pendingBatchCancelledCount += 1
+        processNextBatchItem()
       }
     } else {
-      refreshKey++
+      processNextBatchItem()
     }
   }
-  // Launch Android's consent dialog. Verify runs ONLY from the result
-  // callback above (or if the launch itself throws), never on a timer
-  // while the dialog should be showing.
+
   fun launchConsent(item: MediaLibraryItem, sender: android.content.IntentSender, stage: String) {
-    setPendingDelete(item)
+    pendingBatchIsSystem = false
+    pendingBatchCurrentJson = serializeItems(listOf(item))
     deleteLog("consent-launch", item, "from=$stage")
     try {
       deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
     } catch (e: Exception) {
-      deleteLog(
-        "consent-launch", item,
-        "launch failed ${e.javaClass.simpleName}:${e.message}",
-      )
-      setPendingDelete(null)
-      afterDelete(item, "stage=consent-launch error=${e.javaClass.simpleName}:${e.message}")
+      deleteLog("consent-launch", item, "launch failed ${e.javaClass.simpleName}:${e.message}")
+      pendingBatchCurrentJson = ""
+      appendFailure(item.name, "consent dialog failed: ${e.message ?: e.javaClass.simpleName}")
+      processNextBatchItem()
     }
   }
 
-  var startQDelete: (MediaLibraryItem) -> Unit = {}
   val writePermissionLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.RequestPermission(),
   ) { granted ->
-    val item = pendingDeleteItem()
-    setPendingDelete(null)
-    deleteLog("write-permission", item, "granted=$granted")
-    if (item == null) return@rememberLauncherForActivityResult
+    val wasWaiting = pendingBatchWaitingWrite
+    pendingBatchWaitingWrite = false
+    val queued = deserializeItems(pendingBatchItemsJson)
+    deleteLog("write-permission", queued.firstOrNull(), "count=${queued.size} granted=$granted")
+    if (!wasWaiting || queued.isEmpty()) return@rememberLauncherForActivityResult
     if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-      startQDelete(item)
+      processNextBatchItem()
     } else if (granted) {
-      doDelete(item)
+      processNextBatchItem()
     } else {
+      clearBatchState()
       toast("Storage permission needed to delete files")
       refreshKey++
     }
   }
+
   val writeLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.StartIntentSenderForResult(),
   ) { result ->
@@ -583,6 +740,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         }
         if (ok && resolved != null) migratePlaybackState(pending.first.name, resolved)
         toast(if (ok) "Renamed" else "Rename failed")
+        selectedUriList = emptyList()
         refreshKey++
       }
     } else if (pending != null) {
@@ -590,136 +748,179 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       refreshKey++
     }
   }
-  fun launchSystemDelete(item: MediaLibraryItem): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-    // Normalized Video-collection URI first, original as fallback.
-    for (uri in listOf(normalizedUri(item), item.uri).distinct()) {
-      try {
-        val sender = MediaStore.createDeleteRequest(
-          context.contentResolver, listOf(uri),
-        ).intentSender
-        setPendingDelete(item)
-        deleteLog("system-delete-launch", item, "uri=$uri")
-        deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
-        return true
-      } catch (e: Exception) {
-        deleteLog(
-          "system-delete-launch", item,
-          "uri=$uri error=${e.javaClass.simpleName}:${e.message}",
-        )
-      }
+
+  fun launchSystemBatchDelete(items: List<MediaLibraryItem>): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || items.isEmpty()) return false
+    val uris = items.map(::normalizedUri).distinct()
+    return try {
+      val sender = MediaStore.createDeleteRequest(context.contentResolver, uris).intentSender
+      clearBatchState()
+      pendingBatchIsSystem = true
+      pendingBatchItemsJson = serializeItems(items)
+      deleteLog("system-delete-launch", items.first(), "count=${uris.size}")
+      deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+      true
+    } catch (e: Exception) {
+      clearBatchState()
+      deleteLog(
+        "system-delete-launch", items.firstOrNull(),
+        "count=${uris.size} error=${e.javaClass.simpleName}:${e.message}",
+      )
+      false
     }
-    return false
   }
 
-  startQDelete = { item ->
-    // Android 10: with requestLegacyExternalStorage=true + WRITE_EXTERNAL_STORAGE,
-    // File.delete() can remove primary-storage files cleanly without leaving
-    // orphaned rows. If File.delete() fails (e.g. SD card or scoped storage),
-    // ask MediaStore for RecoverableSecurityException consent instead of
-    // deleting the row blindly.
+  processNextBatchItem = next@{
+    val remaining = deserializeItems(pendingBatchItemsJson)
+    if (remaining.isEmpty()) {
+      finishBatchVerify(
+        toVerify = deserializeItems(pendingBatchVerifyJson),
+        preFailed = deserializeFailures(pendingBatchFailedJson),
+        cancelledCount = pendingBatchCancelledCount,
+      )
+      return@next
+    }
     scope.launch {
-      var sender: android.content.IntentSender? = null
-      var diag = ""
-      val gone = withContext(Dispatchers.IO) {
-        val file = realFile(item)
-        if (file != null && file.exists()) {
-          val deleted = try {
-            file.delete()
-          } catch (e: Exception) {
-            diag = "stage=legacy-q-file error=${e.javaClass.simpleName}:${e.message}"
-            false
-          }
-          if (deleted && !file.exists()) {
-            diag = "legacyFileDeleted=true " + deleteFileAndRow(item, "legacy-q-cleanup")
-            return@withContext isGone(item)
-          }
-        }
-        try {
-          val rows = context.contentResolver.delete(normalizedUri(item), null, null)
-          diag = "stage=consent-attempt rows=$rows fileExists=${file?.exists()}"
-          deleteLog("consent-attempt", item, diag)
-          if (rows > 0 && file?.exists() == true) {
-            // Row disappeared while file stayed: try raw-file cleanup once more.
-            diag += " " + deleteFileAndRow(item, "post-row-cleanup")
-          }
-        } catch (e: Exception) {
-          sender = consentSenderFrom(e, item)
-          if (sender != null) {
-            deleteLog(
-              "consent-attempt", item,
-              "consent sender via ${e.javaClass.name}",
-            )
+      val queue = remaining.toMutableList()
+      while (queue.isNotEmpty()) {
+        val item = queue.removeAt(0)
+        pendingBatchItemsJson = serializeItems(queue)
+        var sender: android.content.IntentSender? = null
+        var failureReason: String? = null
+        var shouldVerify = false
+        withContext(Dispatchers.IO) {
+          if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            val file = realFile(item)
+            if (file != null && file.exists()) {
+              val deleted = try {
+                file.delete()
+              } catch (e: Exception) {
+                deleteLog("legacy-q-file", item, "error=${e.javaClass.simpleName}:${e.message}")
+                false
+              }
+              if (deleted && !file.exists()) {
+                // Real file is gone: clean up the MediaStore row and verify.
+                deleteFileAndRow(item, "legacy-q-cleanup")
+                shouldVerify = true
+                return@withContext
+              }
+            }
+            // Real file still exists (e.g. SD card or scoped storage): ask for
+            // RecoverableSecurityException consent instead of deleting the row blindly.
+            val fileStillExists = file != null && file.exists()
+            try {
+              if (fileStillExists) {
+                // Only probe MediaStore for RecoverableSecurityException if legacy File.delete failed;
+                // never treat a surviving real file as deleted.
+                val rows = context.contentResolver.delete(normalizedUri(item), null, null)
+                deleteLog("consent-attempt", item, "rows=$rows fileExists=${file?.exists()}")
+                if (file?.exists() == true) {
+                  failureReason = "library entry removed, file still in storage"
+                } else {
+                  shouldVerify = true
+                }
+              } else {
+                deleteFileAndRow(item, "legacy-q-row-only")
+                shouldVerify = true
+              }
+            } catch (e: Exception) {
+              sender = consentSenderFrom(e, item)
+              if (sender == null) {
+                failureReason = e.message ?: e.javaClass.simpleName
+              }
+            }
           } else {
-            diag = "stage=consent-attempt error=${e.javaClass.name}:${e.message}"
-            deleteLog("consent-attempt", item, diag)
+            // API < 29 or API >= 30 with broad access: real file first, never drop row while file exists.
+            try {
+              deleteFileAndRow(item, "direct")
+              if (realFile(item)?.exists() == true) {
+                failureReason = "file still in storage"
+              } else {
+                shouldVerify = true
+              }
+            } catch (e: Exception) {
+              sender = consentSenderFrom(e, item)
+              if (sender == null) {
+                failureReason = e.message ?: e.javaClass.simpleName
+              }
+            }
           }
         }
-        isGone(item)
-      }
-      when {
-        gone -> {
-          setPendingDelete(null)
-          afterDelete(item, diag)
-        }
-        sender != null -> launchConsent(item, sender!!, "consent-attempt")
-        else -> {
-          setPendingDelete(null)
-          afterDelete(item, diag)
+        when {
+          sender != null -> {
+            launchConsent(item, sender!!, "batch")
+            return@launch
+          }
+          shouldVerify -> appendVerifyItem(item)
+          else -> appendFailure(item.name, failureReason ?: "could not delete")
         }
       }
+      finishBatchVerify(
+        toVerify = deserializeItems(pendingBatchVerifyJson),
+        preFailed = deserializeFailures(pendingBatchFailedJson),
+        cancelledCount = pendingBatchCancelledCount,
+      )
     }
   }
 
-  doDelete = delete@{ item ->
-    deleteLog("start", item, "sdk=${Build.VERSION.SDK_INT}")
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasWritePermission()) {
-      deleteLog("write-permission", item, "requesting (API < 29)")
-      setPendingDelete(item)
+  executeBatchDelete = exec@{ items ->
+    if (items.isEmpty()) return@exec
+    clearBatchState()
+    pendingBatchItemsJson = serializeItems(items)
+    deleteLog("batch-start", items.first(), "count=${items.size} sdk=${Build.VERSION.SDK_INT}")
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && !hasWritePermission()) {
+      pendingBatchWaitingWrite = true
       writePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-      return@delete
+      return@exec
     }
-    if (needsSystemConsent(item)) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        if (!launchSystemDelete(item)) {
-          afterDelete(item, "stage=system-delete-launch failed")
+    processNextBatchItem()
+  }
+
+  fun requestBatchDelete(items: List<MediaLibraryItem>) {
+    if (items.isEmpty()) return
+    // Android 11+ without broad access: ONE system delete dialog for ALL selected files.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && items.any(::needsSystemConsent)) {
+      if (launchSystemBatchDelete(items)) return
+    }
+    // Android 10 (legacy storage), Android 7-9, or Android 11+ with broad access:
+    // ONE app confirmation showing count and total size.
+    val onlyQConsent = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && items.none(::hasLegacyQWrite)
+    if (onlyQConsent) {
+      executeBatchDelete(items)
+    } else {
+      batchDeleteConfirmItems = items
+    }
+  }
+
+  fun shareItems(items: List<MediaLibraryItem>) {
+    if (items.isEmpty()) return
+    try {
+      val intent = if (items.size == 1) {
+        val item = items.first()
+        Intent(Intent.ACTION_SEND).apply {
+          type = item.mimeType ?: "video/*"
+          putExtra(Intent.EXTRA_STREAM, item.uri)
+          clipData = ClipData.newUri(context.contentResolver, item.name, item.uri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return@delete
-      }
-      // Android 10: get WRITE first so File.delete() works on legacy storage.
-      if (!hasWritePermission()) {
-        deleteLog("write-permission", item, "requesting (API 29)")
-        setPendingDelete(item)
-        writePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
       } else {
-        deleteLog("write-permission", item, "already granted (API 29)")
-        startQDelete(item)
-      }
-      return@delete
-    }
-    // No system consent will appear (own file, broad access, or API < 29):
-    // the app dialog was the single confirmation.
-    scope.launch {
-      var sender: android.content.IntentSender? = null
-      var diag = ""
-      val gone = withContext(Dispatchers.IO) {
-        try {
-          diag = deleteFileAndRow(item, "direct")
-        } catch (e: Exception) {
-          sender = consentSenderFrom(e, item)
-          if (sender == null) {
-            diag = "stage=direct error=${e.javaClass.name}:${e.message}"
-          }
+        val mimes = items.mapNotNull { it.mimeType }.distinct()
+        val mimeType = if (mimes.size == 1) mimes.first() else "video/*"
+        val uris = ArrayList(items.map { it.uri })
+        val clip = ClipData.newUri(context.contentResolver, items.first().name, items.first().uri).apply {
+          items.drop(1).forEach { addItem(ClipData.Item(it.uri)) }
         }
-        isGone(item)
+        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+          type = mimeType
+          putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+          clipData = clip
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
       }
-      when {
-        gone -> afterDelete(item, diag)
-        sender != null -> launchConsent(item, sender!!, "direct")
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-          launchSystemDelete(item) -> Unit
-        else -> afterDelete(item, diag)
-      }
+      val title = if (items.size == 1) items.first().name else "Share ${items.size} videos"
+      context.startActivity(Intent.createChooser(intent, title))
+    } catch (_: Exception) {
+      toast("Could not open share sheet")
     }
   }
 
@@ -837,10 +1038,125 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     state = try {
       val items = withContext(Dispatchers.IO) { queryMediaLibrary(context) }
       loadPositions()
+      val validUris = items.mapTo(mutableSetOf()) { it.uri.toString() }
+      if (selectedUriList.any { it !in validUris }) {
+        selectedUriList = selectedUriList.filter { it in validUris }
+      }
       if (items.isEmpty()) MediaLibraryState.Empty else MediaLibraryState.Loaded(items)
     } catch (_: Exception) {
       MediaLibraryState.Error
     }
+  }
+
+  val loadedItems = (state as? MediaLibraryState.Loaded)?.items.orEmpty()
+  val filteredItems = remember(loadedItems, query) {
+    if (query.isBlank()) {
+      loadedItems
+    } else {
+      loadedItems.filter { it.name.contains(query.trim(), ignoreCase = true) }
+    }
+  }
+  val selectedItems = remember(loadedItems, selectedUriList) {
+    if (selectedUriList.isEmpty()) emptyList()
+    else {
+      val set = selectedUriList.toSet()
+      loadedItems.filter { it.uri.toString() in set }
+    }
+  }
+  val inSelectionMode = selectedItems.isNotEmpty()
+  BackHandler(enabled = inSelectionMode) { selectedUriList = emptyList() }
+
+  fun toggleItemSelection(item: MediaLibraryItem) {
+    val key = item.uri.toString()
+    selectedUriList = if (key in selectedUris) {
+      selectedUriList.filterNot { it == key }
+    } else {
+      selectedUriList + key
+    }
+  }
+
+  val selectionBarState = if (inSelectionMode) {
+    val filteredUris = filteredItems.map { it.uri.toString() }
+    val allSelected = filteredUris.isNotEmpty() && filteredUris.all { it in selectedUris }
+    val single = selectedItems.singleOrNull()
+    val singleWatched = single?.let { isWatched(it, playbackPositions) } ?: false
+    val singleProgress = single?.let { progressFraction(it, playbackPositions) }
+    val allowAllFilesAction: (() -> Unit)? = if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()
+    ) {
+      {
+        selectedUriList = emptyList()
+        try {
+          context.startActivity(
+            Intent(
+              android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+              Uri.parse("package:${context.packageName}"),
+            ),
+          )
+        } catch (_: Exception) {
+          toast("Open Settings > Apps > mpvKt to allow it")
+        }
+      }
+    } else {
+      null
+    }
+    MediaSelectionBarState(
+      count = selectedItems.size,
+      allSelected = allSelected,
+      canRename = single != null,
+      isSingleWatched = singleWatched,
+      onCancel = { selectedUriList = emptyList() },
+      onToggleSelectAll = {
+        selectedUriList = if (allSelected) {
+          emptyList()
+        } else {
+          (selectedUriList + filteredUris).distinct()
+        }
+      },
+      onShare = { shareItems(selectedItems) },
+      onDelete = { requestBatchDelete(selectedItems) },
+      onRename = {
+        single?.let {
+          renameText = it.name
+          renameItem = it
+        }
+      },
+      onPlay = {
+        single?.let {
+          selectedUriList = emptyList()
+          HomeScreen.playFile(it.uri.toString(), context)
+        }
+      },
+      onPlayFromStart = if (single != null && (singleProgress != null || singleWatched)) {
+        {
+          selectedUriList = emptyList()
+          setPosition(single, 1) { HomeScreen.playFile(single.uri.toString(), context) }
+        }
+      } else {
+        null
+      },
+      onMarkWatched = {
+        setPositionBatch(selectedItems, 0) { selectedUriList = emptyList() }
+      },
+      onMarkUnwatched = {
+        setPositionBatch(selectedItems, null) { selectedUriList = emptyList() }
+      },
+      onFileInfo = {
+        single?.let {
+          infoItem = it
+          selectedUriList = emptyList()
+        }
+      },
+      onAllowAllFiles = allowAllFilesAction,
+    )
+  } else {
+    null
+  }
+  LaunchedEffect(selectionBarState) {
+    onSelectionBarChange(selectionBarState)
+  }
+  DisposableEffect(Unit) {
+    onDispose { onSelectionBarChange(null) }
   }
 
   Column(modifier = modifier.fillMaxSize()) {
@@ -879,7 +1195,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
     }
     Box(modifier = Modifier.fillMaxSize()) {
-      when (val current = state) {
+      when (state) {
         MediaLibraryState.Loading -> CircularProgressIndicator(
           modifier = Modifier
             .align(Alignment.Center)
@@ -905,14 +1221,7 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
         MediaLibraryState.Empty -> MediaLibraryMessage(stringResource(R.string.home_media_empty))
         MediaLibraryState.Error -> MediaLibraryMessage(stringResource(R.string.home_media_error))
         is MediaLibraryState.Loaded -> {
-          val filtered = remember(current.items, query) {
-            if (query.isBlank()) {
-              current.items
-            } else {
-              current.items.filter { it.name.contains(query.trim(), ignoreCase = true) }
-            }
-          }
-          if (filtered.isEmpty()) {
+          if (filteredItems.isEmpty()) {
             MediaLibraryMessage(stringResource(R.string.home_media_no_results))
           } else {
             if (layout == HomeLayout.Grid) {
@@ -928,13 +1237,18 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
                 horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.medium),
                 verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.medium),
               ) {
-                items(filtered, key = { it.uri.toString() }) { item ->
+                items(filteredItems, key = { it.uri.toString() }) { item ->
                   MediaLibraryCard(
                     item = item,
                     watched = isWatched(item, playbackPositions),
                     progress = progressFraction(item, playbackPositions),
-                    onClick = { HomeScreen.playFile(item.uri.toString(), context) },
-                    onLongClick = { menuItem = item },
+                    selectionMode = inSelectionMode,
+                    selected = item.uri.toString() in selectedUris,
+                    onClick = {
+                      if (inSelectionMode) toggleItemSelection(item)
+                      else HomeScreen.playFile(item.uri.toString(), context)
+                    },
+                    onLongClick = { toggleItemSelection(item) },
                   )
                 }
               }
@@ -949,13 +1263,18 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
                 ),
                 verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
               ) {
-                listItems(filtered, key = { it.uri.toString() }) { item ->
+                listItems(filteredItems, key = { it.uri.toString() }) { item ->
                   MediaLibraryRow(
                     item = item,
                     watched = isWatched(item, playbackPositions),
                     progress = progressFraction(item, playbackPositions),
-                    onClick = { HomeScreen.playFile(item.uri.toString(), context) },
-                    onLongClick = { menuItem = item },
+                    selectionMode = inSelectionMode,
+                    selected = item.uri.toString() in selectedUris,
+                    onClick = {
+                      if (inSelectionMode) toggleItemSelection(item)
+                      else HomeScreen.playFile(item.uri.toString(), context)
+                    },
+                    onLongClick = { toggleItemSelection(item) },
                   )
                 }
               }
@@ -966,81 +1285,6 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
     }
   }
 
-  // Long-press menu (no three-dot buttons anywhere).
-  menuItem?.let { item ->
-    val watched = isWatched(item, playbackPositions)
-    val progress = progressFraction(item, playbackPositions)
-    AlertDialog(
-      onDismissRequest = { menuItem = null },
-      title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-      text = {
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-          MenuOption("Play") {
-            menuItem = null
-            HomeScreen.playFile(item.uri.toString(), context)
-          }
-          if (progress != null || watched) {
-            MenuOption("Play from start") {
-              menuItem = null
-              setPosition(item, 1) { HomeScreen.playFile(item.uri.toString(), context) }
-            }
-          }
-          MenuOption(if (watched) "Mark as unwatched" else "Mark as watched") {
-            menuItem = null
-            setPosition(item, if (watched) null else 0)
-          }
-          MenuOption("File info") { menuItem = null; infoItem = item }
-          MenuOption("Share") {
-            menuItem = null
-            val intent = Intent(Intent.ACTION_SEND).apply {
-              type = item.mimeType ?: "video/*"
-              putExtra(Intent.EXTRA_STREAM, item.uri)
-              clipData = android.content.ClipData.newUri(
-                context.contentResolver, item.name, item.uri,
-              )
-              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, item.name))
-          }
-          MenuOption("Rename") {
-            menuItem = null
-            renameText = item.name
-            renameItem = item
-          }
-          MenuOption("Delete") {
-            menuItem = null
-            if (!needsSystemConsent(item) || hasLegacyQWrite(item)) {
-              deleteItem = item
-            } else {
-              doDelete(item)
-            }
-          }
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            !Environment.isExternalStorageManager()
-          ) {
-            MenuOption("Allow all-files access (optional)") {
-              menuItem = null
-              try {
-                context.startActivity(
-                  Intent(
-                    android.provider.Settings
-                      .ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:${context.packageName}"),
-                  ),
-                )
-              } catch (_: Exception) {
-                toast("Open Settings > Apps > mpvKt to allow it")
-              }
-            }
-          }
-        }
-      },
-      confirmButton = {},
-      dismissButton = {
-        TextButton(onClick = { menuItem = null }) { Text(stringResource(R.string.generic_cancel)) }
-      },
-    )
-  }
   infoItem?.let { item ->
     AlertDialog(
       onDismissRequest = { infoItem = null },
@@ -1067,22 +1311,50 @@ internal fun MediaLibrary(modifier: Modifier = Modifier) {
       },
     )
   }
-  deleteItem?.let { item ->
+  batchDeleteConfirmItems?.let { items ->
+    val totalSize = items.sumOf { it.size }.asHumanReadableByteCountBin()
+    val count = items.size
     AlertDialog(
-      onDismissRequest = { deleteItem = null },
-      title = { Text("Permanently delete?") },
+      onDismissRequest = { batchDeleteConfirmItems = null },
+      title = {
+        Text(if (count == 1) "Permanently delete?" else "Permanently delete $count videos?")
+      },
       text = {
         Text(
-          "Permanently delete ${item.name} from storage? " +
-            "This frees ${item.size.asHumanReadableByteCountBin()}, does not go to any " +
-            "recycle bin, and cannot be undone.",
+          if (count == 1) {
+            "Permanently delete ${items.first().name} from storage? " +
+              "This frees $totalSize, does not go to any recycle bin, and cannot be undone."
+          } else {
+            "Permanently delete $count selected videos ($totalSize total) from storage? " +
+              "This does not go to any recycle bin and cannot be undone."
+          },
         )
       },
       confirmButton = {
-        TextButton(onClick = { deleteItem = null; doDelete(item) }) { Text("Delete") }
+        TextButton(onClick = {
+          val pending = items
+          batchDeleteConfirmItems = null
+          executeBatchDelete(pending)
+        }) { Text("Delete") }
       },
       dismissButton = {
-        TextButton(onClick = { deleteItem = null }) { Text(stringResource(R.string.generic_cancel)) }
+        TextButton(onClick = { batchDeleteConfirmItems = null }) {
+          Text(stringResource(R.string.generic_cancel))
+        }
+      },
+    )
+  }
+  batchDeleteReport?.let { message ->
+    AlertDialog(
+      onDismissRequest = { batchDeleteReport = null },
+      title = { Text("Delete summary") },
+      text = {
+        Text(message, modifier = Modifier.verticalScroll(rememberScrollState()))
+      },
+      confirmButton = {
+        TextButton(onClick = { batchDeleteReport = null }) {
+          Text(stringResource(R.string.generic_ok))
+        }
       },
     )
   }
@@ -1261,6 +1533,8 @@ private fun MediaLibraryRow(
   item: MediaLibraryItem,
   watched: Boolean,
   progress: Float?,
+  selectionMode: Boolean,
+  selected: Boolean,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
 ) {
@@ -1282,8 +1556,12 @@ private fun MediaLibraryRow(
     modifier = Modifier
       .fillMaxWidth()
       .clip(RoundedCornerShape(12.dp))
+      .background(
+        if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+        else Color.Transparent,
+      )
       .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-      .padding(vertical = 4.dp),
+      .padding(horizontal = 4.dp, vertical = 4.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Box(
@@ -1291,6 +1569,13 @@ private fun MediaLibraryRow(
         .width(128.dp)
         .aspectRatio(16f / 9f)
         .clip(RoundedCornerShape(12.dp))
+        .then(
+          if (selected) {
+            Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+          } else {
+            Modifier
+          },
+        )
         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
       contentAlignment = Alignment.Center,
     ) {
@@ -1365,6 +1650,13 @@ private fun MediaLibraryRow(
         overflow = TextOverflow.Ellipsis,
       )
     }
+    if (selectionMode) {
+      Checkbox(
+        checked = selected,
+        onCheckedChange = null,
+        modifier = Modifier.padding(start = 8.dp),
+      )
+    }
   }
 }
 
@@ -1387,6 +1679,8 @@ private fun MediaLibraryCard(
   item: MediaLibraryItem,
   watched: Boolean,
   progress: Float?,
+  selectionMode: Boolean,
+  selected: Boolean,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
 ) {
@@ -1407,13 +1701,25 @@ private fun MediaLibraryCard(
   Column(
     modifier = Modifier
       .clip(RoundedCornerShape(12.dp))
-      .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+      .background(
+        if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+        else Color.Transparent,
+      )
+      .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+      .padding(if (selected) 2.dp else 0.dp),
   ) {
     Box(
       modifier = Modifier
         .fillMaxWidth()
         .aspectRatio(16f / 9f)
         .clip(RoundedCornerShape(12.dp))
+        .then(
+          if (selected) {
+            Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+          } else {
+            Modifier
+          },
+        )
         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
       contentAlignment = Alignment.Center,
     ) {
@@ -1450,6 +1756,34 @@ private fun MediaLibraryCard(
             tint = MaterialTheme.colorScheme.onPrimary,
             modifier = Modifier.size(16.dp),
           )
+        }
+      }
+      if (selectionMode) {
+        Box(
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(6.dp)
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(
+              if (selected) MaterialTheme.colorScheme.primary
+              else Color.Black.copy(alpha = 0.45f),
+            )
+            .border(
+              width = 1.5.dp,
+              color = if (selected) MaterialTheme.colorScheme.primary else Color.White,
+              shape = CircleShape,
+            ),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (selected) {
+            Icon(
+              imageVector = Icons.Filled.Check,
+              contentDescription = "Selected",
+              tint = MaterialTheme.colorScheme.onPrimary,
+              modifier = Modifier.size(16.dp),
+            )
+          }
         }
       }
       item.duration?.takeIf { it > 0 }?.let { duration ->

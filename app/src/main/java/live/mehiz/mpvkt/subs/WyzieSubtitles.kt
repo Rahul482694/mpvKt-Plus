@@ -139,11 +139,11 @@ class WyzieSubtitles(
    * Reopen path: load the subtitle remembered for this video, else scan the video's own
    * folder for `<video>.*.<subtitle ext>`. Called after the file loads; no-op for streams.
    */
-  fun autoLoadForCurrentVideo() {
+  fun autoLoadForCurrentVideo(selectIfLoaded: Boolean = true) {
     val videoUri = currentVideoUri
     val remembered = recall(videoUri)?.takeIf { it.isFile }
     if (remembered != null) {
-      if (videoUri == currentVideoUri) loadOnce(remembered)
+      if (videoUri == currentVideoUri) loadOnce(remembered, selectIfLoaded)
       return
     }
     val videoFile = resolveVideoFile(videoUri) ?: return
@@ -158,12 +158,12 @@ class WyzieSubtitles(
       ?.firstOrNull()
     if (match != null) {
       remember(videoUri, match)
-      if (videoUri == currentVideoUri) loadOnce(match)
+      if (videoUri == currentVideoUri) loadOnce(match, selectIfLoaded)
     }
   }
 
-  private fun loadOnce(file: File) {
-    if (loadedPaths.add(file.absolutePath)) tracks.addSubtitleFile(file.absolutePath)
+  private fun loadOnce(file: File, select: Boolean = true) {
+    if (loadedPaths.add(file.absolutePath)) tracks.addSubtitleFile(file.absolutePath, select)
   }
 
   private fun remember(uri: Uri?, file: File) {
