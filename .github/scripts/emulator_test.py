@@ -721,6 +721,42 @@ def main():
             sub_node = find(tree, desc="Subtitles")
             top = small_top_clickables(tree)
         check_no_overflow("player-controls")
+        # More sheet (3-dots): verify Frame Nav, Mirror, Flip Vert, Ambient, Screenshot tools.
+        more_node = find(tree, desc="More")
+        if more_node is not None:
+            tap_node(more_node)
+            time.sleep(2)
+            more_tree = dump("more-sheet")
+            tools_ok = all(
+                find(more_tree, text=lbl) is not None
+                for lbl in ("Frame Nav", "Mirror", "Flip Vert", "Ambient", "Screenshot")
+            )
+            record("more sheet shows all new tools", tools_ok)
+            check_no_overflow("more-sheet")
+            if tap_text("more-sheet", "Frame Nav", wait=2):
+                time.sleep(2)
+                fn_tree = dump("frame-nav")
+                record("frame nav shows Frame counter", find(fn_tree, text="Frame:", contains=True) is not None)
+                check_no_overflow("frame-nav")
+                close_node = find(fn_tree, desc="Close frame navigation")
+                if close_node is not None:
+                    tap_node(close_node)
+                    time.sleep(2)
+                else:
+                    back(1)
+            tree = dump("player-controls-after-more")
+            sub_node = find(tree, desc="Subtitles")
+            top = small_top_clickables(tree)
+            if sub_node is None and len(top) < 4:
+                width, height = screen_size()
+                adb("shell", "input", "tap", str(height // 2), str(width // 2))
+                time.sleep(2)
+                tree = dump("player-controls-after-more")
+                sub_node = find(tree, desc="Subtitles")
+                top = small_top_clickables(tree)
+        else:
+            record("more sheet opens", False, "More button not found")
+
         if sub_node is not None or len(top) >= 4:
             # Subtitles button by its content description (v1.1.10);
             # positional fallback: decoder, subtitles, audio, quality, more.
@@ -740,39 +776,6 @@ def main():
             back(2)
         else:
             record("subtitle sheet opens", False, f"top controls found: {len(top)}")
-
-        # More sheet (3-dots): verify Frame Nav, Mirror, Flip Vert, Ambient, Screenshot tools.
-        tree = dump("player-before-more")
-        more_node = find(tree, desc="More")
-        if more_node is None:
-            width, height = screen_size()
-            adb("shell", "input", "tap", str(height // 2), str(width // 2))
-            time.sleep(2)
-            tree = dump("player-before-more")
-            more_node = find(tree, desc="More")
-        if more_node is not None:
-            tap_node(more_node)
-            time.sleep(2)
-            more_tree = dump("more-sheet")
-            tools_ok = all(
-                find(more_tree, text=lbl) is not None
-                for lbl in ("Frame Nav", "Mirror", "Flip Vert", "Ambient", "Screenshot")
-            )
-            record("more sheet shows all new tools", tools_ok)
-            check_no_overflow("more-sheet")
-            if tap_text("more-sheet", "Frame Nav", wait=2):
-                time.sleep(2)
-                fn_tree = dump("frame-nav")
-                record("frame nav shows Frame counter", find(fn_tree, text="Frame:", contains=True) is not None)
-                check_no_overflow("frame-nav")
-                close_node = find(fn_tree, desc="Close frame navigation")
-                if close_node is not None:
-                    tap_node(close_node)
-                    time.sleep(1)
-                else:
-                    back(1)
-        else:
-            record("more sheet opens", False, "More button not found")
         back(3)
 
     logcat = adb("logcat", "-d").stdout

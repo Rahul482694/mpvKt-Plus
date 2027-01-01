@@ -138,7 +138,8 @@ object LocalServerPreferencesScreen : Screen {
                 )
                 Text(
                   text = if (serverState.running) {
-                    "${serverState.videoCount} videos · Read-only · No password"
+                    val unit = if (serverState.videoCount == 1) "video" else "videos"
+                    "${serverState.videoCount} $unit · Read-only · No password"
                   } else {
                     "Share all videos on your Wi-Fi or hotspot"
                   },
