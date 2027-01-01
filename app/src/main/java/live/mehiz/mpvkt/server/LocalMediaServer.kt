@@ -340,7 +340,7 @@ class LocalMediaServer(
 
   private fun loadThumbnail(entry: VideoEntry): ByteArray? {
     thumbCache.get(entry.id)?.let { return it }
-    val bitmap: Bitmap? = runCatching {
+    val bitmap: Bitmap = runCatching {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         context.contentResolver.loadThumbnail(entry.uri, Size(480, 270), null)
       } else {
