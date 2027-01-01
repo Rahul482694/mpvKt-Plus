@@ -140,7 +140,7 @@ object AboutScreen : Screen {
                   } else {
                     Toast.makeText(
                       context,
-                      "mpvKt is up to date",
+                      "MPV UI is up to date",
                       Toast.LENGTH_SHORT,
                     ).show()
                   }

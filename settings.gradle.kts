@@ -20,5 +20,5 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "mpvKt"
+rootProject.name = "MPV UI"
 include(":app")

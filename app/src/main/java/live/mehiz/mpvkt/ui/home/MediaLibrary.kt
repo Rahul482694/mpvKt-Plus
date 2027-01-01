@@ -1094,7 +1094,7 @@ internal fun MediaLibrary(
             ),
           )
         } catch (_: Exception) {
-          toast("Open Settings > Apps > mpvKt to allow it")
+          toast("Open Settings > Apps > MPV UI to allow it")
         }
       }
     } else {

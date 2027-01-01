@@ -247,7 +247,7 @@ object AdvancedPreferencesScreen : Screen {
                 } catch (_: Exception) {
                   Toast.makeText(
                     context,
-                    "Open Settings > Apps > mpvKt to allow it",
+                    "Open Settings > Apps > MPV UI to allow it",
                     Toast.LENGTH_SHORT,
                   ).show()
                 }

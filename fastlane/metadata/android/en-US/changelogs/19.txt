@@ -1,0 +1,1 @@
+Version 1.1.17 rebrands the app to MPV UI everywhere user-facing (home top bar, launcher label, About, dialogs, toasts, crash log name, privacy policy, README, and release APK names/titles) while keeping the exact same color theme, fonts, UI layout, and package ID so existing installs update in place with all settings, history, and Wyzie keys preserved.

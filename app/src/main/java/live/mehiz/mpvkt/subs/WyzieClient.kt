@@ -50,7 +50,7 @@ class WyzieClient(private val json: Json) {
   companion object {
     private const val BASE = "https://sub.wyzie.io"
     private const val CINEMETA = "https://v3-cinemeta.strem.io/catalog"
-    private const val USER_AGENT = "mpvKt/1.0 (Android) WyzieSubs"
+    private const val USER_AGENT = "MPV-UI/1.0 (Android) WyzieSubs"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_REDIRECTS = 5

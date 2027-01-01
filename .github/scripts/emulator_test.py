@@ -234,7 +234,7 @@ def dismiss_anr(prefix="anr"):
         if anr is None:
             return
         msg = anr.get("text") or ""
-        if "mpvkt" in msg.casefold():
+        if "mpv ui" in msg.casefold() or "mpvkt" in msg.casefold():
             record("app not ANR", False, msg)
             return
         print(f"Dismissing system ANR dialog: {msg}", flush=True)
@@ -252,7 +252,8 @@ def main():
     time.sleep(8)
     dismiss_anr("startup-anr")
 
-    # Home without permission: prompt, search bar, top-bar file icons, stream FAB.
+    # Home without permission: MPV UI title, prompt, search bar, top-bar file icons, stream FAB.
+    check_text("home-no-permission", "MPV UI")
     check_text("home-no-permission", "Allow access")
     check_text("home-no-permission", "Search videos")
     for label in ("Pick a file", "Open file picker", "Open url"):

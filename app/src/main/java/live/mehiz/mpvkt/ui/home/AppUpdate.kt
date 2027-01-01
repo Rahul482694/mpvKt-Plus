@@ -85,7 +85,7 @@ internal suspend fun checkForAppUpdate(
     conn.connectTimeout = 15_000
     conn.readTimeout = 15_000
     conn.setRequestProperty("Accept", "application/vnd.github+json")
-    conn.setRequestProperty("User-Agent", "mpvKt/${BuildConfig.VERSION_NAME}")
+    conn.setRequestProperty("User-Agent", "MPV-UI/${BuildConfig.VERSION_NAME}")
     if (conn.responseCode != 200) {
       runCatching { conn.errorStream?.close() }
       return@withContext null
@@ -164,7 +164,7 @@ private suspend fun downloadApk(
     conn.connectTimeout = 20_000
     conn.readTimeout = 30_000
     conn.instanceFollowRedirects = true
-    conn.setRequestProperty("User-Agent", "mpvKt/${BuildConfig.VERSION_NAME}")
+    conn.setRequestProperty("User-Agent", "MPV-UI/${BuildConfig.VERSION_NAME}")
     if (conn.responseCode != HttpURLConnection.HTTP_OK) {
       runCatching { conn.errorStream?.close() }
       error("server returned ${conn.responseCode}")
@@ -214,7 +214,7 @@ private fun launchInstaller(context: Context, file: File): String? {
           Uri.parse("package:${context.packageName}"),
         ),
       )
-      return "Allow installing apps from mpvKt, then tap Install again."
+      return "Allow installing apps from MPV UI, then tap Install again."
     }
     val uri = FileProvider.getUriForFile(
       context,
@@ -247,7 +247,7 @@ internal fun AppUpdateDialog(release: AppRelease, onDismiss: () -> Unit) {
     text = {
       Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
         Text(
-          release.notes.ifBlank { "A new version of mpvKt is available." },
+          release.notes.ifBlank { "A new version of MPV UI is available." },
           modifier = Modifier
             .heightIn(max = 300.dp)
             .verticalScroll(rememberScrollState()),

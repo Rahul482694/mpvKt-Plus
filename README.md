@@ -1,4 +1,4 @@
-# <img alt="app icon" src=".github/assets/app_icon.svg" width="48" /> mpvKt
+# <img alt="app icon" src=".github/assets/app_icon.svg" width="48" /> MPV UI
 A media player for Android based on [mpv-android](https://github.com/mpv-android/mpv-android) aiming to provide a *nicer* user interface over the original.
 
 Maintained by Rahul482694. This is a fork of the upstream mpvKt (Apache-2.0); licence text is unchanged. Everything upstream ships is here unchanged apart from the additions below.
@@ -14,7 +14,12 @@ Maintained by Rahul482694. This is a fork of the upstream mpvKt (Apache-2.0); li
 - **In-player quality, audio and subtitles.** The top-right player controls open subtitle, audio and quality sheets directly during playback. For page links (YouTube and similar) the quality sheet lists the heights the source offers; tapping one re-resolves the same link at that height and resumes at the same position (paused stays paused), and the choice becomes the saved quality. HLS/DASH streams with several video variants switch variant in place. Local files show their fixed resolution instead of fake options. Audio/subtitle rows show language, codec and channels, the current track is marked, subtitles have an explicit Off row, and long-press still sets a secondary subtitle.
 - **Background caching.** Network videos keep fetching ahead on disk while paused or while the app is in the background (foreground service with notification), so jumping forward inside the cached range is instant. The seekbar shows three levels: played in full solid colour with the thumb on it, cached-ahead in the same colour at about 50% opacity, and uncached as a faint track. Settings → yt-dlp has the Background caching toggle (on by default) and a 256/512/1024 MB cache size limit. Local files are not cached, and closing/stopping playback stops fetching.
 - **Delete and rename act on the real file.** Delete removes the actual file from storage (not only its MediaStore row, which on Android 10 could leave the file behind) and only reports the freed size after verifying both the file and the row are gone. There is one confirmation: Android's consent dialog when Android requires it, otherwise the app's own dialog. A one-time broad-access grant (manage-media on Android 12+, all-files on Android 11+, from Settings or the long-press menu) removes the per-file Android dialog; on Android 10 `requestLegacyExternalStorage` plus `WRITE_EXTERNAL_STORAGE` handles primary storage directly and Android's per-file Allow dialog remains the fallback. Rename renames the real file and keeps the watched/progress state under the new name.
-- **Its own package id**, `io.github.rahul482694.mpvkt`, so it installs next to an F-Droid or Play copy of mpvKt instead of replacing it.
+- **Its own package id**, `io.github.rahul482694.mpvkt`, so it installs next to an F-Droid or Play copy of mpvKt instead of replacing it (kept unchanged across the MPV UI rename so existing installs update in place).
+
+## What's new in 1.1.17
+- **Rebranded to MPV UI**: Updated the app name everywhere user-facing — home screen top bar, launcher label, About screen, update prompts, settings/permission toasts, clipboard error label, crash log filename, User-Agent headers, privacy policy, README, Fastlane metadata, and GitHub release APK filenames/titles (`MPV-UI-v1.1.17-*.apk`).
+- **Same theme, fonts, UI, and seamless updates**: Colors, typography, icons, layout, and `applicationId` (`io.github.rahul482694.mpvkt`) are unchanged so existing installs update in place with all settings, playback history, subtitle delays, and Wyzie keys preserved.
+- Version 1.1.17 (`versionCode` 19).
 
 ## What's new in 1.1.16
 - **Per-video memory for subtitle delay and tracks**: Automatically saves and restores subtitle delay (primary and secondary, rounded to exact milliseconds), audio track, and primary + secondary subtitle tracks (including explicit *Off*) for each video whenever reopened. Track and delay changes save automatically with debouncing and apply cleanly after external/Wyzie/network tracks load without overriding manual choices made during playback.
@@ -71,7 +76,7 @@ Maintained by Rahul482694. This is a fork of the upstream mpvKt (Apache-2.0); li
 <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/7_en-US.png" width="49%" /> <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/8_en-US.png" width="49%" />
 
 ## Installation
-Download the APK from this fork's [Releases](https://github.com/Rahul482694/mpvKt-Plus/releases): `mpvKt-v<version>-arm64-v8a.apk` for most phones, `armeabi-v7a` for older 32-bit devices. Android 7.0 or newer.
+Download the APK from this fork's [Releases](https://github.com/Rahul482694/mpvKt-Plus/releases): `MPV-UI-v<version>-arm64-v8a.apk` for most phones, `armeabi-v7a` for older 32-bit devices. Android 7.0 or newer.
 
 Upstream builds are available from the official sources listed below:
 
@@ -80,7 +85,7 @@ Upstream builds are available from the official sources listed below:
 [<img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" height="80">](https://play.google.com/store/apps/details?id=live.mehiz.mpvkt)
 
 ## Building and releases
-This fork's work lives on the `media-library` branch; `main` is left untouched. Pushing to `media-library` runs the Build and emulator-test workflows. Tagging a version (for example `v1.1.16`) on `media-library` triggers the workflow that builds the signed arm64-v8a and armeabi-v7a APKs and publishes them on the Releases page. Current version: 1.1.16.
+This fork's work lives on the `media-library` branch; `main` is left untouched. Pushing to `media-library` runs the Build and emulator-test workflows. Tagging a version (for example `v1.1.17`) on `media-library` triggers the workflow that builds the signed arm64-v8a and armeabi-v7a APKs and publishes them on the Releases page. Current version: 1.1.17.
 
 ## Acknowledgments
 - [mpv-android](https://github.com/mpv-android) for the base mpv library to use for this project.

@@ -378,7 +378,7 @@ object HomeScreen : Screen {
               TextButton(
                 onClick = {
                   val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                  clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("mpvKt error", details))
+                  clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("MPV UI error", details))
                 },
               ) { Text("Copy full error") }
             }

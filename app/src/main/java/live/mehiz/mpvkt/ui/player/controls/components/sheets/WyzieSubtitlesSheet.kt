@@ -338,7 +338,7 @@ private fun PosterImage(url: String?, modifier: Modifier = Modifier) {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
           connectTimeout = 10_000
           readTimeout = 10_000
-          setRequestProperty("User-Agent", "mpvKt/1.0")
+          setRequestProperty("User-Agent", "MPV-UI/1.0")
         }
         connection.inputStream.use { BitmapFactory.decodeStream(it)?.asImageBitmap() }
       }.getOrNull()
