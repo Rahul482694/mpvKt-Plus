@@ -198,6 +198,7 @@ object LocalServerPreferencesScreen : Screen {
 
         // Live broadcast address card
         if (serverState.running) {
+          val primaryUrl = serverState.lanFallbackUrl ?: serverState.mdnsUrl
           Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(
@@ -210,33 +211,49 @@ object LocalServerPreferencesScreen : Screen {
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Text(
-                text = "Open on any device on the same Wi-Fi:",
+                text = "Open on any phone, TV, or browser on the same Wi-Fi:",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
               Text(
-                text = serverState.mdnsUrl,
+                text = primaryUrl,
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.primary,
               )
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { copyUrl(serverState.mdnsUrl) }) {
+                Button(onClick = { copyUrl(primaryUrl) }) {
                   Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(Modifier.size(6.dp))
                   Text("Copy link")
                 }
-                OutlinedButton(onClick = { openUrl(serverState.mdnsUrl) }) {
+                OutlinedButton(onClick = { openUrl(primaryUrl) }) {
                   Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(Modifier.size(6.dp))
                   Text("Open")
                 }
               }
               if (serverState.lanFallbackUrl != null) {
-                Text(
-                  text = "If a device does not support .local names, use: ${serverState.lanFallbackUrl}",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Custom name: ${serverState.mdnsUrl}",
+                      style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = "Works on Mac, iPhone, Windows 10/11, Linux & Smart TVs (Android Chrome may not resolve .local names on the same phone).",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  IconButton(onClick = { copyUrl(serverState.mdnsUrl) }) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy .local link", modifier = Modifier.size(18.dp))
+                  }
+                }
               } else {
                 Text(
                   text = "Connect to a Wi-Fi network or turn on your hotspot so other devices can reach this phone.",

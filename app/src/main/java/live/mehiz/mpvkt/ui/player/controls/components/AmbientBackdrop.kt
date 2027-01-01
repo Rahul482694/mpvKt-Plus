@@ -1,11 +1,17 @@
 package live.mehiz.mpvkt.ui.player.controls.components
 
 import android.graphics.Bitmap
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.PixelCopy
+import android.view.SurfaceView
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -13,6 +19,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -21,19 +29,30 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import live.mehiz.mpvkt.ui.player.VideoAspect
 import live.mehiz.mpvkt.ui.player.manager.PlayerManager
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
- * Draws a softly blurred ambient glow strictly inside the letterbox/pillarbox regions
- * outside the active video frame. Because it avoids altering SurfaceView Z-order or EGL
- * shaders, it works reliably with hardware decoding on Android 7-16.
+ * Zero-lag ambient glow rendered strictly inside letterbox/pillarbox bars outside the active
+ * video rectangle.
+ *
+ * Performance & landscape fix:
+ * - On Android 8+ (API 26+), samples directly from the rendered SurfaceView via PixelCopy
+ *   instead of calling mpv.grabThumbnail() on the live decoder pipeline (which stalled libmpv
+ *   and caused frame drops/lag).
+ * - Crops the captured bitmap strictly to the active video sub-rect before blurring so
+ *   pillarboxed/letterboxed landscape videos emit real colored light instead of blurring
+ *   black bars into black bars.
+ * - Uses a single non-restarting sampling loop (not keyed on playback position).
  */
 @Composable
 fun AmbientBackdrop(
   playerManager: PlayerManager,
+  surfaceView: SurfaceView,
   modifier: Modifier = Modifier,
 ) {
   val ambientEnabled by playerManager.video.ambientMode.collectAsState()
@@ -45,9 +64,6 @@ fun AmbientBackdrop(
   val rawAspect by playerManager.video.videoAspectValue.collectAsState()
   val rotation by playerManager.video.videoRotateValue.collectAsState()
   val paused by playerManager.playback.paused.collectAsState()
-  val position by playerManager.playback.position.collectAsState()
-  val mirror by playerManager.video.mirror.collectAsState()
-  val flipVertical by playerManager.video.flipVertical.collectAsState()
 
   val videoAspect = remember(rawAspect, rotation) {
     if (rawAspect < 0.01) {
@@ -60,30 +76,44 @@ fun AmbientBackdrop(
   if (videoAspect <= 0.01) return
 
   var blurredBitmap by remember { mutableStateOf<Bitmap?>(null) }
+  val copyThread = remember {
+    HandlerThread("mpv-ui-ambient").apply { start() }
+  }
+  val copyHandler = remember(copyThread) { Handler(copyThread.looper) }
 
-  // Refresh promptly when paused/seeking/flipping, and periodically while playing.
-  LaunchedEffect(ambientEnabled, paused, position / 2, mirror, flipVertical) {
+  DisposableEffect(copyThread) {
+    onDispose {
+      runCatching { copyThread.quitSafely() }
+    }
+  }
+
+  LaunchedEffect(ambientEnabled, paused, videoAspect) {
     while (isActive) {
-      val next = withContext(Dispatchers.IO) {
-        val raw = playerManager.video.grabLowResBitmap(width = 72) ?: return@withContext null
-        try {
-          fastBoxBlur(raw, radius = 5, passes = 2)
-        } finally {
-          if (!raw.isRecycled) raw.recycle()
+      val captured = captureSurfaceSample(
+        surfaceView = surfaceView,
+        copyHandler = copyHandler,
+        playerManager = playerManager,
+        videoAspect = videoAspect,
+      )
+      if (captured != null) {
+        val next = withContext(Dispatchers.Default) {
+          try {
+            fastBoxBlur(captured, radius = 6, passes = 2)
+          } finally {
+            if (!captured.isRecycled) captured.recycle()
+          }
         }
-      }
-      if (next != null) {
         blurredBitmap = next
       }
       if (paused) break
-      delay(1200L)
+      delay(1400L)
     }
   }
 
   val bmp = blurredBitmap ?: return
   Crossfade(
     targetState = bmp,
-    animationSpec = tween(durationMillis = 650),
+    animationSpec = tween(durationMillis = 700),
     label = "ambient_backdrop_crossfade",
     modifier = modifier.fillMaxSize(),
   ) { current ->
@@ -95,7 +125,7 @@ fun AmbientBackdrop(
       val containerAspect = (cw / ch).toDouble()
 
       if (containerAspect > videoAspect + 0.02) {
-        // Left & right pillarbox bars
+        // Left & right pillarbox bars (e.g. 4:3, 1:1, or 9:16 video in landscape)
         val videoW = (ch * videoAspect).toFloat().coerceAtMost(cw)
         val barW = ((cw - videoW) / 2f).coerceAtLeast(0f)
         if (barW < 2f) return@Canvas
@@ -103,43 +133,49 @@ fun AmbientBackdrop(
         val chInt = ch.roundToInt()
         val rightX = (cw - barW).roundToInt()
 
+        // Mirror left/right edges outward from the active video for natural ambient spread
+        val halfSrcW = (imageBitmap.width / 2).coerceAtLeast(1)
         drawImage(
           image = imageBitmap,
+          srcOffset = IntOffset.Zero,
+          srcSize = IntSize(halfSrcW, imageBitmap.height),
           dstOffset = IntOffset(0, 0),
           dstSize = IntSize(barWInt, chInt),
-          alpha = 0.72f,
+          alpha = 0.85f,
         )
         drawImage(
           image = imageBitmap,
+          srcOffset = IntOffset((imageBitmap.width - halfSrcW).coerceAtLeast(0), 0),
+          srcSize = IntSize(halfSrcW, imageBitmap.height),
           dstOffset = IntOffset(rightX, 0),
           dstSize = IntSize(barWInt, chInt),
-          alpha = 0.72f,
+          alpha = 0.85f,
         )
-        // Subtle inner edge vignette so the video frame blends smoothly
+        // Soft vignette so glow fades smoothly into the outer screen edges and video border
         drawRect(
           brush = Brush.horizontalGradient(
-            0f to Color.Black.copy(alpha = 0.42f),
-            0.7f to Color.Black.copy(alpha = 0.18f),
-            1f to Color.Black.copy(alpha = 0.55f),
+            0f to Color.Black.copy(alpha = 0.45f),
+            0.72f to Color.Black.copy(alpha = 0.14f),
+            1f to Color.Black.copy(alpha = 0.30f),
             startX = 0f,
             endX = barW,
           ),
-          topLeft = androidx.compose.ui.geometry.Offset.Zero,
-          size = androidx.compose.ui.geometry.Size(barW, ch),
+          topLeft = Offset.Zero,
+          size = Size(barW, ch),
         )
         drawRect(
           brush = Brush.horizontalGradient(
-            0f to Color.Black.copy(alpha = 0.55f),
-            0.3f to Color.Black.copy(alpha = 0.18f),
-            1f to Color.Black.copy(alpha = 0.42f),
+            0f to Color.Black.copy(alpha = 0.30f),
+            0.28f to Color.Black.copy(alpha = 0.14f),
+            1f to Color.Black.copy(alpha = 0.45f),
             startX = cw - barW,
             endX = cw,
           ),
-          topLeft = androidx.compose.ui.geometry.Offset(cw - barW, 0f),
-          size = androidx.compose.ui.geometry.Size(barW, ch),
+          topLeft = Offset(cw - barW, 0f),
+          size = Size(barW, ch),
         )
       } else if (videoAspect > containerAspect + 0.02) {
-        // Top & bottom letterbox bars
+        // Top & bottom letterbox bars (e.g. 16:9 or 21:9 video in portrait)
         val videoH = (cw / videoAspect).toFloat().coerceAtMost(ch)
         val barH = ((ch - videoH) / 2f).coerceAtLeast(0f)
         if (barH < 2f) return@Canvas
@@ -147,42 +183,120 @@ fun AmbientBackdrop(
         val cwInt = cw.roundToInt()
         val bottomY = (ch - barH).roundToInt()
 
+        val halfSrcH = (imageBitmap.height / 2).coerceAtLeast(1)
         drawImage(
           image = imageBitmap,
+          srcOffset = IntOffset.Zero,
+          srcSize = IntSize(imageBitmap.width, halfSrcH),
           dstOffset = IntOffset(0, 0),
           dstSize = IntSize(cwInt, barHInt),
-          alpha = 0.72f,
+          alpha = 0.85f,
         )
         drawImage(
           image = imageBitmap,
+          srcOffset = IntOffset(0, (imageBitmap.height - halfSrcH).coerceAtLeast(0)),
+          srcSize = IntSize(imageBitmap.width, halfSrcH),
           dstOffset = IntOffset(0, bottomY),
           dstSize = IntSize(cwInt, barHInt),
-          alpha = 0.72f,
+          alpha = 0.85f,
         )
         drawRect(
           brush = Brush.verticalGradient(
-            0f to Color.Black.copy(alpha = 0.42f),
-            0.7f to Color.Black.copy(alpha = 0.18f),
-            1f to Color.Black.copy(alpha = 0.55f),
+            0f to Color.Black.copy(alpha = 0.45f),
+            0.72f to Color.Black.copy(alpha = 0.14f),
+            1f to Color.Black.copy(alpha = 0.30f),
             startY = 0f,
             endY = barH,
           ),
-          topLeft = androidx.compose.ui.geometry.Offset.Zero,
-          size = androidx.compose.ui.geometry.Size(cw, barH),
+          topLeft = Offset.Zero,
+          size = Size(cw, barH),
         )
         drawRect(
           brush = Brush.verticalGradient(
-            0f to Color.Black.copy(alpha = 0.55f),
-            0.3f to Color.Black.copy(alpha = 0.18f),
-            1f to Color.Black.copy(alpha = 0.42f),
+            0f to Color.Black.copy(alpha = 0.30f),
+            0.28f to Color.Black.copy(alpha = 0.14f),
+            1f to Color.Black.copy(alpha = 0.45f),
             startY = ch - barH,
             endY = ch,
           ),
-          topLeft = androidx.compose.ui.geometry.Offset(0f, ch - barH),
-          size = androidx.compose.ui.geometry.Size(cw, barH),
+          topLeft = Offset(0f, ch - barH),
+          size = Size(cw, barH),
         )
       }
     }
+  }
+}
+
+private suspend fun captureSurfaceSample(
+  surfaceView: SurfaceView,
+  copyHandler: Handler,
+  playerManager: PlayerManager,
+  videoAspect: Double,
+): Bitmap? {
+  val sw = surfaceView.width
+  val sh = surfaceView.height
+  if (sw < 16 || sh < 16 || !surfaceView.holder.surface.isValid) return null
+
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    // Capture a tiny GPU-scaled copy of the SurfaceView without stalling libmpv!
+    val targetW = 96
+    val targetH = (targetW * sh / sw.toFloat()).roundToInt().coerceIn(32, 160)
+    val fullBmp = runCatching {
+      Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+    }.getOrNull() ?: return null
+
+    val result = suspendCancellableCoroutine<Int> { cont ->
+      try {
+        PixelCopy.request(
+          surfaceView,
+          fullBmp,
+          { code -> if (cont.isActive) cont.resume(code) },
+          copyHandler,
+        )
+      } catch (_: Exception) {
+        if (cont.isActive) cont.resume(PixelCopy.ERROR_UNKNOWN)
+      }
+    }
+
+    if (result != PixelCopy.SUCCESS) {
+      if (!fullBmp.isRecycled) fullBmp.recycle()
+      return null
+    }
+
+    // Crop out the black letterbox/pillarbox bars BEFORE blurring so the glow is pure video color!
+    return cropActiveVideo(fullBmp, videoAspect)
+  }
+
+  // API 24-25 fallback only: gently grab a tiny bitmap off main thread.
+  return withContext(Dispatchers.IO) {
+    playerManager.video.grabLowResBitmap(width = 64)
+  }
+}
+
+private fun cropActiveVideo(source: Bitmap, videoAspect: Double): Bitmap {
+  val w = source.width
+  val h = source.height
+  if (w < 8 || h < 8 || videoAspect <= 0.01) return source
+  val containerAspect = w.toDouble() / h.toDouble()
+  val (cropX, cropY, cropW, cropH) = when {
+    containerAspect > videoAspect + 0.02 -> {
+      val vw = (h * videoAspect).roundToInt().coerceIn(4, w)
+      val x = ((w - vw) / 2).coerceIn(0, w - vw)
+      intArrayOf(x, 0, vw, h)
+    }
+    videoAspect > containerAspect + 0.02 -> {
+      val vh = (w / videoAspect).roundToInt().coerceIn(4, h)
+      val y = ((h - vh) / 2).coerceIn(0, h - vh)
+      intArrayOf(0, y, w, vh)
+    }
+    else -> return source
+  }
+  return try {
+    val cropped = Bitmap.createBitmap(source, cropX, cropY, cropW, cropH)
+    if (cropped !== source && !source.isRecycled) source.recycle()
+    cropped
+  } catch (_: Exception) {
+    source
   }
 }
 
@@ -199,7 +313,6 @@ private fun fastBoxBlur(source: Bitmap, radius: Int, passes: Int): Bitmap {
   val window = r * 2 + 1
 
   repeat(passes) {
-    // Horizontal pass
     for (y in 0 until h) {
       val rowOffset = y * w
       var sumR = 0
@@ -225,7 +338,6 @@ private fun fastBoxBlur(source: Bitmap, radius: Int, passes: Int): Bitmap {
         sumB += (pAdd and 0xFF) - (pRem and 0xFF)
       }
     }
-    // Vertical pass
     for (x in 0 until w) {
       var sumR = 0
       var sumG = 0

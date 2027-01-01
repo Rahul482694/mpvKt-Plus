@@ -60,11 +60,6 @@ class VideoSettings(
   val ambientMode: StateFlow<Boolean> = playerPreferences.ambientMode.stateIn(scope)
   val videoAspectValue: StateFlow<Double> = mpv.propFlow("video-params/aspect", 0.0)
   val videoRotateValue: StateFlow<Int> = mpv.propFlow("video-params/rotate", 0)
-  val estimatedFrameNumber: StateFlow<Int> = mpv.propFlow("estimated-frame-number", -1)
-  val estimatedFrameCount: StateFlow<Int> = mpv.propFlow("estimated-frame-count", 0)
-  val containerFps: StateFlow<Double> = mpv.propFlow("container-fps", 0.0)
-  val timePosPrecise: StateFlow<Double> = mpv.propFlow("time-pos", 0.0)
-  val durationPrecise: StateFlow<Double> = mpv.propFlow("duration", 0.0)
 
   private val _mirror = MutableStateFlow(false)
   val mirror: StateFlow<Boolean> = _mirror.asStateFlow()
@@ -150,42 +145,48 @@ class VideoSettings(
     runCatching { mpv.command("frame-back-step") }
   }
 
-  fun currentFrameNumber(): Int {
-    val est = estimatedFrameNumber.value
-    if (est >= 0) return est + 1
-    val fps = effectiveFps()
-    val pos = timePosPrecise.value
-    return (pos * fps).roundToInt().coerceAtLeast(1)
-  }
-
-  fun totalFrameCount(): Int {
-    val est = estimatedFrameCount.value
-    if (est > 0) return est
-    val fps = effectiveFps()
-    val dur = durationPrecise.value
-    return (dur * fps).roundToInt().coerceAtLeast(1)
-  }
-
-  private fun effectiveFps(): Double {
-    val fps = containerFps.value
+  // On-demand getters only called while Frame Nav is open.
+  // Keeping these out of permanent propFlow observers avoids firing per-frame JNI
+  // callbacks on every frame during normal playback (which caused lag and frame skips).
+  fun readEffectiveFps(): Double {
+    val fps = runCatching { mpv.getPropertyDouble("container-fps") }.getOrNull() ?: 0.0
     return if (fps > 1.0 && fps < 240.0) fps else 30.0
   }
 
-  fun seekToFrame(frameOneBased: Int) {
-    val total = totalFrameCount()
-    val targetFrame = frameOneBased.coerceIn(1, total)
-    val fps = effectiveFps()
-    val targetSeconds = ((targetFrame - 1).coerceAtLeast(0) / fps).coerceIn(
-      0.0,
-      durationPrecise.value.coerceAtLeast(0.0),
-    )
+  fun readDurationSeconds(): Double =
+    (runCatching { mpv.getPropertyDouble("duration") }.getOrNull() ?: 0.0).coerceAtLeast(0.0)
+
+  fun readPositionSeconds(): Double =
+    (runCatching { mpv.getPropertyDouble("time-pos") }.getOrNull() ?: 0.0).coerceAtLeast(0.0)
+
+  fun readTotalFrameCount(): Int {
+    val est = runCatching { mpv.getPropertyInt("estimated-frame-count") }.getOrNull() ?: 0
+    if (est > 0) return est
+    return (readDurationSeconds() * readEffectiveFps()).roundToInt().coerceAtLeast(1)
+  }
+
+  fun readCurrentFrameNumber(totalFrames: Int = readTotalFrameCount()): Int {
+    val est = runCatching { mpv.getPropertyInt("estimated-frame-number") }.getOrNull() ?: -1
+    val computed = if (est >= 0) {
+      est + 1
+    } else {
+      (readPositionSeconds() * readEffectiveFps()).roundToInt() + 1
+    }
+    return computed.coerceIn(1, totalFrames.coerceAtLeast(1))
+  }
+
+  fun seekToFrame(frameOneBased: Int, totalFrames: Int = readTotalFrameCount()) {
+    val targetFrame = frameOneBased.coerceIn(1, totalFrames.coerceAtLeast(1))
+    val fps = readEffectiveFps()
+    val dur = readDurationSeconds()
+    val targetSeconds = ((targetFrame - 1).coerceAtLeast(0) / fps).coerceIn(0.0, dur)
     runCatching {
       mpv.prop("pause", true)
       mpv.command("seek", String.format(Locale.US, "%.4f", targetSeconds), "absolute+exact")
     }
   }
 
-  fun grabLowResBitmap(width: Int = 96): Bitmap? {
+  fun grabLowResBitmap(width: Int = 64): Bitmap? {
     val raw = runCatching { mpv.grabThumbnail(width) }.getOrNull() ?: return null
     val flipH = _mirror.value
     val flipV = _flipVertical.value

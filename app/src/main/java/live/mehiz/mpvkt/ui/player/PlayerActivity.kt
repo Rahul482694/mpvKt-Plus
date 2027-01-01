@@ -139,6 +139,7 @@ class PlayerActivity : AppCompatActivity() {
           )
           AmbientBackdrop(
             playerManager = service.playerManager,
+            surfaceView = player,
           )
           if (frameNavShown) {
             FrameNavOverlay(

@@ -641,7 +641,7 @@ def main():
                 record(
                     "local server starts broadcasting",
                     find(tree_on, text="Broadcasting videos") is not None
-                    and find(tree_on, text="http://mpvui.local:8080") is not None,
+                    and find(tree_on, text="mpvui.local:8080", contains=True) is not None,
                 )
                 check_no_overflow("local-server-on")
                 # Real end-to-end HTTP verification via adb forward (GET, Range 206, DELETE/POST 405).

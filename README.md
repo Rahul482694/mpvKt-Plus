@@ -16,6 +16,13 @@ Maintained by Rahul482694. This is a fork of the upstream mpvKt (Apache-2.0); li
 - **Delete and rename act on the real file.** Delete removes the actual file from storage (not only its MediaStore row, which on Android 10 could leave the file behind) and only reports the freed size after verifying both the file and the row are gone. There is one confirmation: Android's consent dialog when Android requires it, otherwise the app's own dialog. A one-time broad-access grant (manage-media on Android 12+, all-files on Android 11+, from Settings or the long-press menu) removes the per-file Android dialog; on Android 10 `requestLegacyExternalStorage` plus `WRITE_EXTERNAL_STORAGE` handles primary storage directly and Android's per-file Allow dialog remains the fallback. Rename renames the real file and keeps the watched/progress state under the new name.
 - **Its own package id**, `io.github.rahul482694.mpvkt`, so it installs next to an F-Droid or Play copy of mpvKt instead of replacing it (kept unchanged across the MPV UI rename so existing installs update in place).
 
+## What's new in 1.1.19
+- **Fixed video lag & frame skipping**: Removed permanent per-frame `estimated-frame-number` / `time-pos` JNI observers from `VideoSettings` (Frame Nav now polls lightly on demand only while open), and rewrote `Ambient` to sample via GPU `PixelCopy` instead of stalling `libmpv` with `mpv.grabThumbnail()` during playback.
+- **Fixed Ambient in landscape**: Crops out the black letterbox/pillarbox bars from the `PixelCopy` sample before blurring so landscape pillarboxed/letterboxed videos emit real matching colored glow instead of blurring black bars.
+- **Fixed Frame Nav & web theme colors**: Replaced the hardcoded light-blue `Frame: X/Y` counter color with the active `MaterialTheme.colorScheme.primary` theme color, added a sleek compact circular slider thumb + slim track, and matched the local web gallery accent to the purple theme.
+- **Fixed Local server Wi-Fi broadcasting & Chrome access**: Bound the RFC 6762 mDNS responder explicitly to the active Wi-Fi/hotspot `NetworkInterface` with unicast (`QU`) replies and 30s keepalives. Made the guaranteed-working LAN URL (`http://<ip>:8080`) the primary `Open` / `Copy link` action so Android Chrome never hits `DNS_PROBE_FINISHED_NXDOMAIN`, while keeping the custom `.local` name (`http://mpvui.local:8080`) right below with its own Copy button for Mac, iPhone, Windows 10/11, Linux, and Smart TVs.
+- Version 1.1.19 (`versionCode` 21).
+
 ## What's new in 1.1.18
 - **Frame Nav & Video Screenshot (More menu → Tools)**: Enter a clean full-screen Frame Nav overlay with a centered `Frame: X/Y` counter, horizontal drag or slider scrubbing across the entire video frame by frame, previous/next frame buttons with hold-to-repeat, and instant PNG screenshot capture saved straight to `Pictures/MPV UI` via `MediaStore` (visible immediately in Gallery on Android 7–16, zero UI overlays).
 - **Mirror, Flip Vert & Ambient (More menu → Tools)**: Clean Material 3 quick-tool tiles inside the 3-dots More menu for horizontal flip (`Mirror`, `hflip`), vertical flip (`Flip Vert`, `vflip`, automatically switches zero-copy `mediacodec` to `mediacodec-copy` while active so hardware-decoded videos actually flip), and `Ambient` blurred glow inside letterbox/pillarbox bars (persisted across sessions).
@@ -91,7 +98,7 @@ Upstream builds are available from the official sources listed below:
 [<img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" height="80">](https://play.google.com/store/apps/details?id=live.mehiz.mpvkt)
 
 ## Building and releases
-This fork's work lives on the `media-library` branch; `main` is left untouched. Pushing to `media-library` runs the Build and emulator-test workflows. Tagging a version (for example `v1.1.18`) on `media-library` triggers the workflow that builds the signed arm64-v8a and armeabi-v7a APKs and publishes them on the Releases page. Current version: 1.1.18.
+This fork's work lives on the `media-library` branch; `main` is left untouched. Pushing to `media-library` runs the Build and emulator-test workflows. Tagging a version (for example `v1.1.19`) on `media-library` triggers the workflow that builds the signed arm64-v8a and armeabi-v7a APKs and publishes them on the Releases page. Current version: 1.1.19.
 
 ## Acknowledgments
 - [mpv-android](https://github.com/mpv-android) for the base mpv library to use for this project.

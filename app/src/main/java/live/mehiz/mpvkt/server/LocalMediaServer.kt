@@ -454,7 +454,7 @@ class LocalMediaServer(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>$safeName · MPV UI</title>
 <style>
-:root{color-scheme:dark;--bg:#0f1014;--card:#191b22;--border:#2a2e3a;--text:#f1f3f8;--muted:#9aa3b2;--accent:#b5c7ff}
+:root{color-scheme:dark;--bg:#0f1014;--card:#191b22;--border:#2a2e3a;--text:#f1f3f8;--muted:#9aa3b2;--accent:#d0bcff}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
 header{position:sticky;top:0;z-index:10;background:rgba(15,16,20,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);padding:14px 18px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}

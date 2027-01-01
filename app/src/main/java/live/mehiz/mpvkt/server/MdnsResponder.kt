@@ -7,14 +7,17 @@ import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Lightweight RFC 6762 mDNS responder so LAN clients (Safari, macOS, iOS, Windows 10/11,
- * Linux Avahi, modern Android Chrome) can reach `http://<customName>.local:<port>` without
- * typing an IP address.
+ * Lightweight RFC 6762 mDNS responder bound explicitly to the active Wi-Fi/hotspot interface
+ * so LAN clients supporting mDNS (macOS, iOS, Windows 10/11, Linux Avahi, smart TVs) can reach
+ * `http://<customName>.local:<port>`.
+ *
+ * Also answers unicast (QU) queries directly and sends periodic keepalive announcements.
  */
 class MdnsResponder(
   private val context: Context,
@@ -25,6 +28,7 @@ class MdnsResponder(
   private val fqdn = "$hostLabel.local"
   private val running = AtomicBoolean(false)
   private var socket: MulticastSocket? = null
+  private var joinedInterface: NetworkInterface? = null
   private var multicastLock: WifiManager.MulticastLock? = null
   private var workerThread: Thread? = null
 
@@ -41,42 +45,75 @@ class MdnsResponder(
     workerThread = Thread({
       try {
         val group = InetAddress.getByName(MDNS_ADDR)
-        val ms = MulticastSocket(MDNS_PORT).apply {
+        val groupSock = InetSocketAddress(group, MDNS_PORT)
+        val lanInfo = findLanInterfaceAndIpv4()
+        val ms = MulticastSocket(null).apply {
           reuseAddress = true
           soTimeout = 1000
-          runCatching { joinGroup(group) }
+          bind(InetSocketAddress(MDNS_PORT))
+          if (lanInfo != null) {
+            runCatching {
+              networkInterface = lanInfo.first
+              joinGroup(groupSock, lanInfo.first)
+              joinedInterface = lanInfo.first
+            }.onFailure {
+              runCatching { joinGroup(group) }
+            }
+          } else {
+            runCatching { joinGroup(group) }
+          }
         }
         socket = ms
 
         // Send initial gratuitous announcements so clients cache the name immediately.
-        repeat(2) {
-          ipv4Provider()?.let { ip -> sendAnnouncement(ms, group, ip, ttlSeconds = 120) }
+        repeat(3) {
+          ipv4Provider()?.let { ip -> sendResponse(ms, group, MDNS_PORT, ip, ttlSeconds = 120) }
           runCatching { Thread.sleep(250) }
         }
 
         val buffer = ByteArray(1500)
+        var lastAnnounceMs = System.currentTimeMillis()
         while (running.get()) {
           val packet = DatagramPacket(buffer, buffer.size)
           try {
             ms.receive(packet)
             val data = packet.data.copyOf(packet.length)
-            if (isMatchingQuery(data)) {
+            val match = matchQuery(data)
+            if (match != null) {
               val ip = ipv4Provider() ?: continue
-              sendAnnouncement(ms, group, ip, ttlSeconds = 120)
+              if (match.unicastRequested && packet.address != null && packet.port > 0) {
+                sendResponse(ms, packet.address, packet.port, ip, ttlSeconds = 120)
+              }
+              sendResponse(ms, group, MDNS_PORT, ip, ttlSeconds = 120)
             }
           } catch (_: java.net.SocketTimeoutException) {
             // Normal poll timeout so we exit promptly on stop().
           } catch (e: Exception) {
             if (running.get()) Log.w(TAG, "mDNS receive error: ${e.message}")
           }
+
+          val now = System.currentTimeMillis()
+          if (running.get() && now - lastAnnounceMs > 30_000L) {
+            lastAnnounceMs = now
+            ipv4Provider()?.let { ip -> sendResponse(ms, group, MDNS_PORT, ip, ttlSeconds = 120) }
+          }
         }
 
         // Send goodbye record (TTL=0) on clean shutdown.
-        ipv4Provider()?.let { ip -> sendAnnouncement(ms, group, ip, ttlSeconds = 0) }
+        ipv4Provider()?.let { ip -> sendResponse(ms, group, MDNS_PORT, ip, ttlSeconds = 0) }
       } catch (e: Exception) {
         Log.w(TAG, "mDNS responder failed to start: ${e.message}")
       } finally {
-        runCatching { socket?.leaveGroup(InetAddress.getByName(MDNS_ADDR)) }
+        runCatching {
+          val group = InetAddress.getByName(MDNS_ADDR)
+          val iface = joinedInterface
+          if (iface != null) {
+            socket?.leaveGroup(InetSocketAddress(group, MDNS_PORT), iface)
+          } else {
+            socket?.leaveGroup(group)
+          }
+        }
+        joinedInterface = null
         runCatching { socket?.close() }
         socket = null
         runCatching { multicastLock?.release() }
@@ -97,27 +134,31 @@ class MdnsResponder(
     multicastLock = null
   }
 
-  private fun isMatchingQuery(packet: ByteArray): Boolean {
-    if (packet.size < 12) return false
+  private data class QueryMatch(val unicastRequested: Boolean)
+
+  private fun matchQuery(packet: ByteArray): QueryMatch? {
+    if (packet.size < 12) return null
     val flags = ((packet[2].toInt() and 0xFF) shl 8) or (packet[3].toInt() and 0xFF)
     // QR bit == 0 means query.
-    if ((flags and 0x8000) != 0) return false
+    if ((flags and 0x8000) != 0) return null
     val qdCount = ((packet[4].toInt() and 0xFF) shl 8) or (packet[5].toInt() and 0xFF)
-    if (qdCount <= 0) return false
+    if (qdCount <= 0) return null
 
     var offset = 12
     repeat(qdCount.coerceAtMost(8)) {
-      val (name, nextOffset) = readDnsName(packet, offset) ?: return false
+      val (name, nextOffset) = readDnsName(packet, offset) ?: return null
       offset = nextOffset
-      if (offset + 4 > packet.size) return false
+      if (offset + 4 > packet.size) return null
       val qType = ((packet[offset].toInt() and 0xFF) shl 8) or (packet[offset + 1].toInt() and 0xFF)
+      val qClass = ((packet[offset + 2].toInt() and 0xFF) shl 8) or (packet[offset + 3].toInt() and 0xFF)
       offset += 4
       // Type A (1) or ANY (255)
       if ((qType == 1 || qType == 255) && name.equals(fqdn, ignoreCase = true)) {
-        return true
+        val qu = (qClass and 0x8000) != 0
+        return QueryMatch(unicastRequested = qu)
       }
     }
-    return false
+    return null
   }
 
   private fun readDnsName(packet: ByteArray, start: Int): Pair<String, Int>? {
@@ -147,9 +188,10 @@ class MdnsResponder(
     return null
   }
 
-  private fun sendAnnouncement(
+  private fun sendResponse(
     ms: MulticastSocket,
-    group: InetAddress,
+    target: InetAddress,
+    port: Int,
     ip: Inet4Address,
     ttlSeconds: Int,
   ) {
@@ -176,7 +218,7 @@ class MdnsResponder(
 
     val payload = out.toByteArray()
     runCatching {
-      ms.send(DatagramPacket(payload, payload.size, group, MDNS_PORT))
+      ms.send(DatagramPacket(payload, payload.size, target, port))
     }
   }
 
@@ -197,7 +239,7 @@ class MdnsResponder(
       return cleaned.ifBlank { "mpvui" }
     }
 
-    fun findLanIpv4(): Inet4Address? {
+    fun findLanInterfaceAndIpv4(): Pair<NetworkInterface, Inet4Address>? {
       return runCatching {
         val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
         val preferred = listOf("wlan", "ap", "swlan", "eth", "en")
@@ -210,12 +252,14 @@ class MdnsResponder(
           val addrs = iface.inetAddresses?.toList().orEmpty()
           for (addr in addrs) {
             if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-              return@runCatching addr
+              return@runCatching iface to addr
             }
           }
         }
         null
       }.getOrNull()
     }
+
+    fun findLanIpv4(): Inet4Address? = findLanInterfaceAndIpv4()?.second
   }
 }

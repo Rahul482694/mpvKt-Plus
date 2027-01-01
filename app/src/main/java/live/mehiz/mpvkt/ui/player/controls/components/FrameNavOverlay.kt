@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -14,21 +15,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -52,17 +56,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import live.mehiz.mpvkt.ui.player.manager.PlayerManager
 import kotlin.math.roundToInt
 
 /**
- * Distraction-free Frame Nav overlay matching the user's reference layout:
- * - Centered top frame counter ("Frame: X/Y")
+ * Distraction-free Frame Nav overlay matching the app's Material 3 color theme:
+ * - Centered top frame counter ("Frame: X/Y") themed with MaterialTheme.colorScheme.primary
  * - Horizontal drag anywhere on the frame to scrub frame-by-frame across the entire video
- * - Compact full-video frame slider for quick jumping across the whole video
- * - Bottom-right floating bar: << (prev frame), Camera (screenshot), >> (next frame), X (close)
+ * - Sleek compact frame scrubber slider for quick jumping across the whole video
+ * - Bottom-right floating pill: << (prev frame), Camera (screenshot), >> (next frame), X (close)
+ *
+ * Uses lightweight on-demand frame polling ONLY while open (zero overhead during normal playback).
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FrameNavOverlay(
   playerManager: PlayerManager,
@@ -73,46 +81,27 @@ fun FrameNavOverlay(
   val haptics = LocalHapticFeedback.current
   val scope = rememberCoroutineScope()
   val video = playerManager.video
-
-  val estFrameNum by video.estimatedFrameNumber.collectAsState()
-  val estFrameCount by video.estimatedFrameCount.collectAsState()
-  val timePos by video.timePosPrecise.collectAsState()
-  val duration by video.durationPrecise.collectAsState()
-  val fps by video.containerFps.collectAsState()
   val mediaTitle by playerManager.playback.mediaTitle.collectAsState()
 
-  val totalFrames = remember(estFrameCount, duration, fps) {
-    if (estFrameCount > 0) {
-      estFrameCount
-    } else {
-      val safeFps = if (fps > 1.0 && fps < 240.0) fps else 30.0
-      (duration * safeFps).roundToInt().coerceAtLeast(1)
-    }
-  }
-  val liveFrame = remember(estFrameNum, timePos, fps, totalFrames) {
-    val computed = if (estFrameNum >= 0) {
-      estFrameNum + 1
-    } else {
-      val safeFps = if (fps > 1.0 && fps < 240.0) fps else 30.0
-      (timePos * safeFps).roundToInt() + 1
-    }
-    computed.coerceIn(1, totalFrames)
-  }
-
-  var displayFrame by remember { mutableIntStateOf(liveFrame) }
+  var totalFrames by remember { mutableIntStateOf(video.readTotalFrameCount()) }
+  var displayFrame by remember { mutableIntStateOf(video.readCurrentFrameNumber(totalFrames)) }
   var isDragging by remember { mutableStateOf(false) }
   var dragAccumulator by remember { mutableFloatStateOf(0f) }
   var flashVisible by remember { mutableStateOf(false) }
   var repeatJob by remember { mutableStateOf<Job?>(null) }
   var seekDebounceJob by remember { mutableStateOf<Job?>(null) }
 
-  LaunchedEffect(liveFrame, isDragging) {
-    if (!isDragging) displayFrame = liveFrame
-  }
-
-  // Ensure playback is paused while in Frame Nav mode
+  // Pause and poll frame position lightly ONLY while Frame Nav is visible.
   LaunchedEffect(Unit) {
     playerManager.playback.setPaused(true)
+    while (isActive) {
+      val total = video.readTotalFrameCount()
+      totalFrames = total
+      if (!isDragging) {
+        displayFrame = video.readCurrentFrameNumber(total)
+      }
+      delay(250L)
+    }
   }
 
   fun scheduleFrameSeek(targetFrame: Int, immediate: Boolean = false) {
@@ -121,7 +110,7 @@ fun FrameNavOverlay(
     seekDebounceJob?.cancel()
     seekDebounceJob = scope.launch {
       if (!immediate) delay(35L)
-      video.seekToFrame(clamped)
+      video.seekToFrame(clamped, totalFrames)
     }
   }
 
@@ -177,6 +166,10 @@ fun FrameNavOverlay(
     repeatJob = null
   }
 
+  val accentColor = MaterialTheme.colorScheme.primary
+  val pillBg = Color.Black.copy(alpha = 0.70f)
+  val pillBorder = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+
   Box(
     modifier = modifier
       .fillMaxSize()
@@ -187,7 +180,6 @@ fun FrameNavOverlay(
             dragAccumulator = 0f
           },
           onHorizontalDrag = { _, dragAmount ->
-            // ~12px per single frame for controlled frame-by-frame scrolling across the whole video
             dragAccumulator += dragAmount
             val steps = (dragAccumulator / 12f).toInt()
             if (steps != 0) {
@@ -218,7 +210,7 @@ fun FrameNavOverlay(
         )
       },
   ) {
-    // Brief white shutter flash when taking a screenshot
+    // Brief shutter flash when taking a screenshot
     AnimatedVisibility(
       visible = flashVisible,
       enter = fadeIn(tween(40)),
@@ -232,10 +224,11 @@ fun FrameNavOverlay(
       )
     }
 
-    // Top centered frame counter matching the reference screenshot
+    // Top centered frame counter matching the active app color theme
     Surface(
       shape = RoundedCornerShape(999.dp),
-      color = Color.Black.copy(alpha = 0.62f),
+      color = pillBg,
+      border = pillBorder,
       modifier = Modifier
         .align(Alignment.TopCenter)
         .statusBarsPadding()
@@ -243,13 +236,13 @@ fun FrameNavOverlay(
     ) {
       Text(
         text = "Frame: $displayFrame/$totalFrames",
-        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-        color = Color(0xFFB5C7FF),
+        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+        color = accentColor,
         modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
       )
     }
 
-    // Bottom bar: compact full-video frame scrubber + bottom-right action icons
+    // Bottom bar: sleek compact frame scrubber + bottom-right action pill
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -277,11 +270,34 @@ fun FrameNavOverlay(
               scheduleFrameSeek(displayFrame, immediate = true)
             },
             valueRange = 1f..totalFrames.toFloat(),
-            colors = SliderDefaults.colors(
-              thumbColor = Color.White,
-              activeTrackColor = MaterialTheme.colorScheme.primary,
-              inactiveTrackColor = Color.White.copy(alpha = 0.3f),
-            ),
+            thumb = {
+              Box(
+                modifier = Modifier
+                  .size(16.dp)
+                  .clip(CircleShape)
+                  .background(accentColor),
+              )
+            },
+            track = { sliderState ->
+              val fraction = ((sliderState.value - sliderState.valueRange.start) /
+                (sliderState.valueRange.endInclusive - sliderState.valueRange.start).coerceAtLeast(1f))
+                .coerceIn(0f, 1f)
+              Box(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(4.dp)
+                  .clip(CircleShape)
+                  .background(Color.White.copy(alpha = 0.28f)),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(accentColor),
+                )
+              }
+            },
             modifier = Modifier.weight(1f),
           )
         } else {
@@ -291,7 +307,8 @@ fun FrameNavOverlay(
         // Bottom-right floating action bar: << [Camera] >> X
         Surface(
           shape = RoundedCornerShape(999.dp),
-          color = Color.Black.copy(alpha = 0.62f),
+          color = pillBg,
+          border = pillBorder,
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -326,7 +343,7 @@ fun FrameNavOverlay(
               Icon(
                 imageVector = Icons.Rounded.PhotoCamera,
                 contentDescription = "Take screenshot",
-                tint = Color.White,
+                tint = accentColor,
                 modifier = Modifier.size(24.dp),
               )
             }
