@@ -163,7 +163,9 @@ fun FrameNavOverlay(
     repeatJob = null
   }
 
-  val accentColor = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+  val surfaceColor = MaterialTheme.colorScheme.surface
+  val isDarkTheme = (0.299f * surfaceColor.red + 0.587f * surfaceColor.green + 0.114f * surfaceColor.blue) < 0.5f
+  val accentColor = if (isDarkTheme) {
     MaterialTheme.colorScheme.primary
   } else {
     MaterialTheme.colorScheme.primaryContainer
