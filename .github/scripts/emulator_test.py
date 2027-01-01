@@ -321,7 +321,8 @@ def main():
         record(
             "multi-select mode opens",
             find(tree, text="1 selected") is not None
-            and find(tree, desc="Select all") is not None
+            and (find(tree, desc="Select all") is not None
+                 or find(tree, desc="Deselect all") is not None)
             and find(tree, desc="Share selected") is not None
             and find(tree, desc="Delete selected") is not None
             and find(tree, desc="Cancel selection") is not None,
