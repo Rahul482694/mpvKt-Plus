@@ -40,10 +40,12 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,6 +59,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -525,22 +529,43 @@ object HomeScreen : Screen {
               OpenLinkMode.YtDlp to "yt-dlp",
               OpenLinkMode.Torrent to "Torrent",
             )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-              modeOptions.forEachIndexed { index, (value, label) ->
-                SegmentedButton(
-                  selected = activeMode == value,
-                  onClick = { chosenMode = value },
-                  enabled = !resolving,
-                  shape = SegmentedButtonDefaults.itemShape(index = index, count = modeOptions.size),
-                  icon = {},
-                  label = {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(50),
+              color = MaterialTheme.colorScheme.surfaceContainerHighest,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                modeOptions.forEach { (value, label) ->
+                  val selected = activeMode == value
+                  Surface(
+                    modifier = Modifier
+                      .weight(1f)
+                      .clip(RoundedCornerShape(50))
+                      .clickable(enabled = !resolving) { chosenMode = value },
+                    shape = RoundedCornerShape(50),
+                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                  ) {
                     Text(
                       text = label,
-                      style = MaterialTheme.typography.labelMedium,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                      } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                      },
                       maxLines = 1,
+                      modifier = Modifier.padding(vertical = 8.dp),
+                      textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     )
-                  },
-                )
+                  }
+                }
               }
             }
             if (activeMode == OpenLinkMode.Torrent) {
