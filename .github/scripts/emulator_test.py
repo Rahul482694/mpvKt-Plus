@@ -450,7 +450,7 @@ def main():
         if tap_text("home-view-menu", "List view", wait=2):
             record(
                 "list view shows video",
-                find(dump("home-list"), text="sample-video.mp4") is not None,
+                wait_text("home-list", "sample-video.mp4", timeout=15),
             )
             adb("shell", "am", "force-stop", PKG)
             time.sleep(2)

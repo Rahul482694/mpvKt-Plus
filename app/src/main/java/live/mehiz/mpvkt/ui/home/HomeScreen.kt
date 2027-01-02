@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -522,24 +520,27 @@ object HomeScreen : Screen {
               lineLimits = TextFieldLineLimits.SingleLine,
               enabled = !resolving,
             )
-            Row(
-              modifier = Modifier.horizontalScroll(rememberScrollState()),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              listOf(
-                OpenLinkMode.Direct to "Direct",
-                OpenLinkMode.YtDlp to "yt-dlp",
-                OpenLinkMode.Torrent to "Torrent",
-              ).forEach { (value, label) ->
-                Row(
-                  modifier = Modifier
-                    .clickable(enabled = !resolving) { chosenMode = value }
-                    .padding(end = 12.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                ) {
-                  RadioButton(selected = activeMode == value, onClick = { chosenMode = value }, enabled = !resolving)
-                  Text(label, maxLines = 1)
-                }
+            val modeOptions = listOf(
+              OpenLinkMode.Direct to "Direct",
+              OpenLinkMode.YtDlp to "yt-dlp",
+              OpenLinkMode.Torrent to "Torrent",
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+              modeOptions.forEachIndexed { index, (value, label) ->
+                SegmentedButton(
+                  selected = activeMode == value,
+                  onClick = { chosenMode = value },
+                  enabled = !resolving,
+                  shape = SegmentedButtonDefaults.itemShape(index = index, count = modeOptions.size),
+                  icon = {},
+                  label = {
+                    Text(
+                      text = label,
+                      style = MaterialTheme.typography.labelMedium,
+                      maxLines = 1,
+                    )
+                  },
+                )
               }
             }
             if (activeMode == OpenLinkMode.Torrent) {
