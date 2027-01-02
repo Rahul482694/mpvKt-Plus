@@ -48,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import live.mehiz.mpvkt.R
+import live.mehiz.mpvkt.preferences.preference.collectAsState
 import live.mehiz.mpvkt.presentation.components.PlayerSheet
 import live.mehiz.mpvkt.presentation.components.WyzieKeyForm
 import live.mehiz.mpvkt.subs.SubtitleException
@@ -82,7 +83,9 @@ fun WyzieSubtitlesSheet(
   var busyId by remember(mediaTitle) { mutableStateOf<String?>(null) }
   var error by remember(mediaTitle) { mutableStateOf<String?>(null) }
   var searchJob by remember(mediaTitle) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-  var needsKey by remember { mutableStateOf(!wyzie.keyConfigured) }
+  val storedKey by wyzie.keyPreference().collectAsState()
+  val needsKey = storedKey.isBlank()
+  var showKeyEditor by remember { mutableStateOf(false) }
   val searchFailed = stringResource(R.string.wyzie_search_failed)
   val downloadFailed = stringResource(R.string.wyzie_download_failed)
 
@@ -140,20 +143,39 @@ fun WyzieSubtitlesSheet(
         .padding(bottom = MaterialTheme.spacing.large),
       verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
     ) {
-      Text(
-        stringResource(R.string.player_sheets_wyzie_title),
-        style = MaterialTheme.typography.titleMedium,
-        modifier = Modifier.padding(top = MaterialTheme.spacing.medium),
-      )
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = MaterialTheme.spacing.medium),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          stringResource(R.string.player_sheets_wyzie_title),
+          style = MaterialTheme.typography.titleMedium,
+        )
+        if (!needsKey) {
+          TextButton(onClick = { showKeyEditor = !showKeyEditor }) {
+            Text(if (showKeyEditor) "Hide key" else "Manage key")
+          }
+        }
+      }
 
-      if (needsKey) {
-        Text(stringResource(R.string.wyzie_no_key_hint), style = MaterialTheme.typography.bodyMedium)
+      if (needsKey || showKeyEditor) {
+        if (needsKey) {
+          Text(stringResource(R.string.wyzie_no_key_hint), style = MaterialTheme.typography.bodyMedium)
+        }
         WyzieKeyForm(
-          key = wyzie.currentKey(),
+          key = storedKey,
           onSave = { key ->
             wyzie.saveKey(key)
-            needsKey = !wyzie.keyConfigured
-            if (!needsKey) {
+            val removed = key.trim().isEmpty()
+            if (removed) {
+              results = null
+              showKeyEditor = false
+              Toast.makeText(context, "Wyzie API key removed", Toast.LENGTH_SHORT).show()
+            } else {
+              showKeyEditor = false
               Toast.makeText(context, R.string.wyzie_key_saved, Toast.LENGTH_SHORT).show()
             }
           },

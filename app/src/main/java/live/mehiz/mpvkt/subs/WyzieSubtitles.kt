@@ -50,10 +50,17 @@ class WyzieSubtitles(
   val keyConfigured: Boolean
     get() = preferences.wyzieKey.get().isNotBlank()
 
+  fun keyPreference() = preferences.wyzieKey
+
   fun currentKey(): String = preferences.wyzieKey.get()
 
   fun saveKey(key: String) {
-    preferences.wyzieKey.set(key.trim())
+    val trimmed = key.trim()
+    if (trimmed.isEmpty()) {
+      preferences.wyzieKey.delete()
+    } else {
+      preferences.wyzieKey.set(trimmed)
+    }
   }
 
   fun suggestedQuery(mediaTitle: String): String = SubtitleNameParser.searchQueryFrom(mediaTitle)

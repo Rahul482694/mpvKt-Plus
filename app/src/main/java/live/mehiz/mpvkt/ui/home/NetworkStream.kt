@@ -196,16 +196,23 @@ internal fun needsYtDlp(url: String): Boolean {
   return PAGE_HOSTS.any { host == it || host.endsWith(".$it") }
 }
 
-/** First http(s) link inside shared text such as "Look at this https://…". */
+/** First http(s) or magnet link inside shared text such as "Look at this https://…". */
 internal fun firstLink(text: String?): String? =
-  text?.let { Regex("""https?://\S+""").find(it)?.value?.trimEnd('.', ',', ')', ']', '"', '\'') }
+  text?.let {
+    Regex("""(?:https?://|magnet:\?)\S+""", RegexOption.IGNORE_CASE)
+      .find(it)?.value?.trimEnd('.', ',', ')', ']', '"', '\'')
+  }
 
-/** True when the clipboard text is a single http(s) link worth pre-filling. */
+/** True when the clipboard text is a single http(s) or magnet link worth pre-filling. */
 internal fun clipboardLink(text: String?): String? {
   val trimmed = text?.trim() ?: return null
   if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
   val lower = trimmed.lowercase()
-  return if (lower.startsWith("http://") || lower.startsWith("https://")) trimmed else null
+  return if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("magnet:?")) {
+    trimmed
+  } else {
+    null
+  }
 }
 
 private var ytdlpInitialised = false

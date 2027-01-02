@@ -438,25 +438,63 @@ def main():
         record("permanent batch delete removes both files", False,
                "seeded copies never appeared")
 
-    # Layout toggle: grid -> list, persists across restart, back to grid.
-    if tap_desc("home-media", "Switch to list view", wait=2):
+    # View toggle menu: grid -> list (persists across restart) -> folder -> back -> grid.
+    if tap_desc("home-media", "Change view", wait=2):
+        menu = dump("home-view-menu")
         record(
-            "list view shows video",
-            find(dump("home-list"), text="sample-video.mp4") is not None
-            and find(dump("home-list"), desc="Switch to grid view") is not None,
+            "view menu shows Grid, List, Folder",
+            find(menu, text="Grid view") is not None
+            and find(menu, text="List view") is not None
+            and find(menu, text="Folder view") is not None,
         )
-        adb("shell", "am", "force-stop", PKG)
-        time.sleep(2)
-        adb("shell", "am", "start", "-n", f"{PKG}/live.mehiz.mpvkt.MainActivity")
-        time.sleep(5)
-        wait_text("home-list-restart", "sample-video.mp4")
-        record(
-            "list view persists after restart",
-            find(dump("home-list-restart"), desc="Switch to grid view") is not None,
-        )
-        tap_desc("home-list-restart", "Switch to grid view", wait=2)
+        if tap_text("home-view-menu", "List view", wait=2):
+            record(
+                "list view shows video",
+                find(dump("home-list"), text="sample-video.mp4") is not None,
+            )
+            adb("shell", "am", "force-stop", PKG)
+            time.sleep(2)
+            adb("shell", "am", "start", "-n", f"{PKG}/live.mehiz.mpvkt.MainActivity")
+            time.sleep(5)
+            wait_text("home-list-restart", "sample-video.mp4")
+            if tap_desc("home-list-restart", "Change view", wait=2):
+                if tap_text("home-folder-menu", "Folder view", wait=2):
+                    ftree = dump("home-folder-root")
+                    has_movies = find(ftree, text="Movies") is not None
+                    record("folder view shows Movies folder", has_movies)
+                    check_no_overflow("home-folder-root")
+                    if has_movies:
+                        tap_text("home-folder-root", "Movies", wait=2)
+                        mtree = dump("home-folder-movies")
+                        record(
+                            "folder drill-down shows sample video",
+                            find(mtree, text="sample-video.mp4") is not None,
+                        )
+                        back(2)
+                        record(
+                            "back returns to root folders",
+                            find(dump("home-folder-back"), text="Movies") is not None,
+                        )
+                    if tap_desc("home-folder-back", "Change view", wait=2):
+                        tap_text("home-view-back-grid", "Grid view", wait=2)
+                else:
+                    back(1)
 
-    # Search filters the grid.
+    # Sort and filter menu opens alongside the view toggle and lists all options.
+    if tap_desc("home-media", "Sort and filter", wait=2):
+        stree = dump("home-sort-menu")
+        record(
+            "sort and filter menu lists options",
+            find(stree, text="Date") is not None
+            and find(stree, text="Name") is not None
+            and find(stree, text="Size") is not None
+            and find(stree, text="Duration") is not None
+            and find(stree, text="Watched") is not None,
+        )
+        check_no_overflow("home-sort-menu")
+        back(1)
+
+    # Search filters the grid and keeps view/sort icons visible.
     if tap_text("home-media", "Search videos", wait=1):
         adb("shell", "input", "text", "sample-video")
         time.sleep(2)
@@ -466,15 +504,26 @@ def main():
             find(tree, text="sample-video.mp4") is not None
             and find(tree, text="sample-audio.mp3") is None,
         )
+        record(
+            "sort icon visible during search",
+            find(tree, desc="Sort and filter") is not None,
+        )
         for _ in range(16):
             adb("shell", "input", "keyevent", "67")
         back()
         time.sleep(1)
 
-    # Stream FAB -> URL dialog; invalid protocol shows the original error.
+    # Stream FAB -> URL dialog; invalid protocol shows the original error, Torrent mode visible.
     if tap_desc("home-media", "Open url", wait=2):
-        check_text("home-url-dialog", "URL")
-        if tap_text("home-url-dialog", "URL", wait=1):
+        utree = dump("home-url-dialog")
+        record(
+            "open url dialog shows Torrent mode",
+            find(utree, text="Torrent") is not None
+            and find(utree, text="Direct") is not None
+            and find(utree, text="yt-dlp") is not None,
+        )
+        check_text("home-url-dialog", "URL", contains=True)
+        if tap_text("home-url-dialog", "URL", contains=True, wait=1):
             adb("shell", "input", "text", "notaurl")
             time.sleep(2)
             check_text("home-url-invalid", "Invalid protocol")
@@ -483,7 +532,7 @@ def main():
     # yt-dlp resolve is cancellable / times out instead of hanging:
     # open a non-direct page link in yt-dlp mode, then Cancel during resolving.
     if tap_desc("home-media", "Open url", wait=2):
-        if tap_text("home-url-dialog", "URL", wait=1):
+        if tap_text("home-url-dialog", "URL", contains=True, wait=1):
             # Unroutable address: resolve stays in flight long enough
             # to cancel (example.com errors out too fast on CI).
             adb("shell", "input", "text", "https://10.255.255.1/watch")
@@ -536,7 +585,7 @@ def main():
     # Saved links: open a direct media link, then reopen the dialog and
     # confirm it is remembered under Recent links.
     if tap_desc("home-media", "Open url", wait=2):
-        if tap_text("home-url-dialog", "URL", wait=1):
+        if tap_text("home-url-dialog", "URL", contains=True, wait=1):
             adb("shell", "input", "text", "https://example.com/video.mp4")
             time.sleep(2)
             tree = dump("home-url-direct")
@@ -597,7 +646,8 @@ def main():
             tree = dump("subtitle-preferences")
             record(
                 "subtitle preferences open",
-                find(tree, text="Wyzie", contains=True) is not None,
+                find(tree, text="Wyzie", contains=True) is not None
+                and find(tree, text="No API key configured", contains=True) is not None,
             )
             check_no_overflow("subtitle-preferences")
             back(2)

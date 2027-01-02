@@ -1,0 +1,5 @@
+- Fixed Wyzie API key removal: Save stays enabled when empty, added clear and Remove key buttons, and synced Preferences with the in-player subtitle sheet.
+- Faster direct video link startup: moved stream cache pruning off the main thread, eliminated blocking SharedPreferences waits on launch, and tuned fast-start mpv probe/buffer options.
+- Added direct in-app torrent streaming via libtorrent4j (magnet links and .torrent files, streaming-order piece deadlines, seeking via local Range proxy, multi-file picker, live peers/speed/buffered pill, 1.5 GB capped auto-cleaned cache).
+- Added Grid / List / nested Folder view toggle (non-empty folders only, recursive counts, step-up Back navigation, remembered across restarts).
+- Added Sort & Filter button beside the view toggle (Date, Name, Size, Duration in both directions + All/Unwatched/In progress/Watched, available in search and folders, remembered across restarts).

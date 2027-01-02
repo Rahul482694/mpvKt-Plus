@@ -3,17 +3,35 @@ package live.mehiz.mpvkt.ui.player
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import live.mehiz.mpvkt.R
+import live.mehiz.mpvkt.torrent.PreparedTorrent
+import live.mehiz.mpvkt.torrent.TorrentStreamEngine
+import live.mehiz.mpvkt.torrent.TorrentVideoFile
 import live.mehiz.mpvkt.ui.home.HomeScreen
 import live.mehiz.mpvkt.ui.home.NetworkHistory
 import live.mehiz.mpvkt.ui.home.YtDlpResolver
@@ -160,6 +178,61 @@ class PlayerActivity : AppCompatActivity() {
               CircularProgressIndicator()
               Text(status, color = Color.White)
             }
+          }
+          pendingTorrent?.let { prepared ->
+            AlertDialog(
+              onDismissRequest = {
+                pendingTorrent = null
+                TorrentStreamEngine.stopStream(deleteFiles = true)
+                if (service.hasMedia != true) finish()
+              },
+              title = {
+                Text(
+                  text = prepared.name,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+              text = {
+                LazyColumn(
+                  modifier = Modifier.heightIn(max = 320.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  items(prepared.videoFiles, key = { it.index }) { file ->
+                    Column(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { startTorrentFile(prepared, file) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    ) {
+                      Text(
+                        text = file.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      Text(
+                        text = formatTorrentBytes(file.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                  }
+                }
+              },
+              confirmButton = {},
+              dismissButton = {
+                TextButton(
+                  onClick = {
+                    pendingTorrent = null
+                    TorrentStreamEngine.stopStream(deleteFiles = true)
+                    if (service.hasMedia != true) finish()
+                  },
+                ) {
+                  Text(getString(R.string.generic_cancel))
+                }
+              },
+            )
           }
         }
       }
@@ -309,6 +382,7 @@ class PlayerActivity : AppCompatActivity() {
   override fun onDestroy() {
     Log.d(TAG, "Exiting")
     resolver.cancel()
+    resolveJob?.cancel()
     pipReceiver?.let {
       runCatching { unregisterReceiver(it) }
       pipReceiver = null
@@ -453,7 +527,52 @@ class PlayerActivity : AppCompatActivity() {
 
   private var resolveJob: Job? = null
   private var resolveStatus by mutableStateOf<String?>(null)
+  private var pendingTorrent by mutableStateOf<PreparedTorrent?>(null)
   private val resolver = YtDlpResolver()
+
+  private fun isTorrentIntent(intent: Intent): Boolean {
+    if (intent.getBooleanExtra(HomeScreen.EXTRA_IS_TORRENT, false)) return false
+    val dataStr = intent.dataString.orEmpty()
+    if (TorrentStreamEngine.isMagnetLink(dataStr)) return true
+    if (intent.action == Intent.ACTION_SEND &&
+      TorrentStreamEngine.isMagnetLink(TorrentStreamEngine.firstMagnetLink(intent.getStringExtra(Intent.EXTRA_TEXT)))
+    ) return true
+    val type = intent.type.orEmpty().lowercase()
+    if (type == "application/x-bittorrent") return true
+    return dataStr.substringBefore('?').lowercase().endsWith(".torrent")
+  }
+
+  private fun startTorrentFile(prepared: PreparedTorrent, file: TorrentVideoFile) {
+    pendingTorrent = null
+    resolveStatus = "Starting torrent stream…"
+    resolveJob = lifecycleScope.launch {
+      try {
+        val session = TorrentStreamEngine.startStream(this@PlayerActivity, prepared, file.index)
+        resolveStatus = null
+        val playable = Intent(Intent.ACTION_VIEW, Uri.parse(session.streamUrl)).apply {
+          putExtra(HomeScreen.EXTRA_IS_TORRENT, true)
+          putExtra("title", session.title)
+        }
+        setIntent(playable)
+        startPlayback(playable)
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (t: Throwable) {
+        resolveStatus = null
+        Toast.makeText(this@PlayerActivity, t.message ?: "Failed to start torrent.", Toast.LENGTH_LONG).show()
+        if (service?.hasMedia != true) finish()
+      }
+    }
+  }
+
+  private fun formatTorrentBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
+    return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+  }
 
   /** The page link in a share or "open with" intent that yt-dlp has to resolve first. */
   private fun pageLink(intent: Intent): String? {
@@ -471,6 +590,40 @@ class PlayerActivity : AppCompatActivity() {
   private fun open(intent: Intent) {
     resolveJob?.cancel()
     resolveStatus = null
+    pendingTorrent = null
+    if (isTorrentIntent(intent)) {
+      resolveStatus = "Connecting to peers…"
+      resolveJob = lifecycleScope.launch {
+        try {
+          val magnet = TorrentStreamEngine.firstMagnetLink(intent.dataString)
+            ?: TorrentStreamEngine.firstMagnetLink(intent.getStringExtra(Intent.EXTRA_TEXT))
+          val prepared = if (magnet != null) {
+            TorrentStreamEngine.prepareMagnet(this@PlayerActivity, magnet) { resolveStatus = it }
+          } else {
+            val uri = intent.data ?: throw IllegalStateException("Missing torrent file.")
+            val bytes = withContext(Dispatchers.IO) {
+              contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("Could not read torrent file.")
+            }
+            TorrentStreamEngine.prepareTorrentBytes(bytes)
+          }
+          resolveStatus = null
+          if (prepared.videoFiles.size == 1) {
+            startTorrentFile(prepared, prepared.videoFiles.first())
+          } else {
+            pendingTorrent = prepared
+          }
+        } catch (ce: CancellationException) {
+          TorrentStreamEngine.stopStream(deleteFiles = true)
+          throw ce
+        } catch (t: Throwable) {
+          resolveStatus = null
+          Toast.makeText(this@PlayerActivity, t.message ?: "Failed to open torrent.", Toast.LENGTH_LONG).show()
+          if (service?.hasMedia != true) finish()
+        }
+      }
+      return
+    }
     val link = pageLink(intent)
     if (link == null) {
       // shared text that is a direct media link, possibly with words around it

@@ -30,8 +30,8 @@ android {
     applicationId = "io.github.rahul482694.mpvkt"
     minSdk = 24
     targetSdk = 36
-    versionCode = 21
-    versionName = "1.1.19"
+    versionCode = 22
+    versionName = "1.1.20"
 
     vectorDrawables {
       useSupportLibrary = true
@@ -168,6 +168,11 @@ dependencies {
   implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
   // YouTube extractor from the NewPipe app (GPL-3.0)
   implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.2")
+  // Direct in-app torrent streaming (MIT); 2.1.0-38 is latest supporting minSdk 24
+  implementation("org.libtorrent4j:libtorrent4j:2.1.0-38")
+  implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-38")
+  implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-38")
+  debugImplementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-38")
   coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
   implementation(libs.metrox.viewmodel.compose)

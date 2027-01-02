@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -39,6 +42,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -73,9 +77,14 @@ import kotlinx.serialization.Serializable
 import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.presentation.Screen
+import live.mehiz.mpvkt.torrent.PreparedTorrent
+import live.mehiz.mpvkt.torrent.TorrentStreamEngine
+import live.mehiz.mpvkt.torrent.TorrentVideoFile
 import live.mehiz.mpvkt.ui.player.PlayerActivity
 import live.mehiz.mpvkt.ui.preferences.PreferencesScreen
 import live.mehiz.mpvkt.ui.utils.LocalBackStack
+
+private enum class OpenLinkMode { Direct, YtDlp, Torrent }
 
 @Serializable
 object HomeScreen : Screen {
@@ -99,15 +108,159 @@ object HomeScreen : Screen {
     var showSelectionMenu by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { appUpdate = checkForAppUpdate(context); prewarmYtDlp(context) }
 
-    // Open a network link: save it, resolve page links with yt-dlp, resume
-    // where he left off. Direct media links play without yt-dlp.
-    fun openNetworkLink(rawUrl: String, ytdlp: Boolean) {
-      val url = firstLink(rawUrl) ?: rawUrl.trim()
-      if (url.isEmpty() || resolving) return
+    var pendingTorrent by remember { mutableStateOf<PreparedTorrent?>(null) }
+
+    fun launchTorrentFile(prepared: PreparedTorrent, file: TorrentVideoFile) {
+      if (resolving) return
       resolving = true
       resolveError = null
       errorDetails = null
-      resolveStatus = if (ytdlp) context.getString(R.string.home_resolving_ytdlp) else ""
+      resolveStatus = "Starting torrent stream…"
+      resolveElapsed = 0
+      resolveJob = scope.launch {
+        try {
+          val session = TorrentStreamEngine.startStream(context, prepared, file.index)
+          pendingTorrent = null
+          showUrlDialog = false
+          val intent = Intent(Intent.ACTION_VIEW, session.streamUrl.toUri()).apply {
+            setClass(context, PlayerActivity::class.java)
+            putExtra(HomeScreen.EXTRA_IS_TORRENT, true)
+            putExtra("title", session.title)
+          }
+          context.startActivity(intent)
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (t: Throwable) {
+          errorDetails = t.stackTraceToString().take(2000)
+          resolveError = t.message?.takeIf { it.isNotBlank() } ?: "Could not start torrent stream."
+        } finally {
+          resolving = false
+          resolveJob = null
+        }
+      }
+    }
+
+    fun openTorrentMagnet(rawUrl: String) {
+      val magnet = TorrentStreamEngine.firstMagnetLink(rawUrl) ?: rawUrl.trim()
+      if (!TorrentStreamEngine.isMagnetLink(magnet) || resolving) return
+      resolving = true
+      resolveError = null
+      errorDetails = null
+      resolveStatus = "Connecting to peers…"
+      resolveElapsed = 0
+      resolveJob = scope.launch {
+        val ticker = launch {
+          while (true) {
+            delay(1000)
+            resolveElapsed += 1
+          }
+        }
+        try {
+          val appCtx = context.applicationContext
+          launch(Dispatchers.IO) {
+            NetworkHistory.recordOpened(appCtx, magnet, null, ytdlp = false)
+          }
+          val prepared = TorrentStreamEngine.prepareMagnet(context, magnet) { resolveStatus = it }
+          launch(Dispatchers.IO) {
+            NetworkHistory.recordOpened(appCtx, magnet, prepared.name, ytdlp = false)
+          }
+          if (prepared.videoFiles.size == 1) {
+            val file = prepared.videoFiles.first()
+            val session = TorrentStreamEngine.startStream(context, prepared, file.index)
+            showUrlDialog = false
+            val intent = Intent(Intent.ACTION_VIEW, session.streamUrl.toUri()).apply {
+              setClass(context, PlayerActivity::class.java)
+              putExtra(HomeScreen.EXTRA_IS_TORRENT, true)
+              putExtra("title", session.title)
+            }
+            context.startActivity(intent)
+          } else {
+            pendingTorrent = prepared
+          }
+        } catch (ce: CancellationException) {
+          TorrentStreamEngine.stopStream(deleteFiles = true)
+          resolveError = null
+        } catch (t: Throwable) {
+          errorDetails = t.stackTraceToString().take(2000)
+          resolveError = t.message?.takeIf { it.isNotBlank() } ?: "Failed to open magnet link."
+        } finally {
+          ticker.cancel()
+          resolving = false
+          resolveJob = null
+          savedLinks = NetworkHistory.list(context)
+        }
+      }
+    }
+
+    val torrentFilePicker = rememberLauncherForActivityResult(
+      ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+      if (uri == null || resolving) return@rememberLauncherForActivityResult
+      resolving = true
+      resolveError = null
+      errorDetails = null
+      resolveStatus = "Reading .torrent file…"
+      resolveElapsed = 0
+      resolveJob = scope.launch {
+        try {
+          val bytes = withContext(Dispatchers.IO) {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+              ?: throw IllegalStateException("Could not open the selected .torrent file.")
+          }
+          val prepared = TorrentStreamEngine.prepareTorrentBytes(bytes)
+          if (prepared.videoFiles.size == 1) {
+            val file = prepared.videoFiles.first()
+            val session = TorrentStreamEngine.startStream(context, prepared, file.index)
+            showUrlDialog = false
+            val intent = Intent(Intent.ACTION_VIEW, session.streamUrl.toUri()).apply {
+              setClass(context, PlayerActivity::class.java)
+              putExtra(HomeScreen.EXTRA_IS_TORRENT, true)
+              putExtra("title", session.title)
+            }
+            context.startActivity(intent)
+          } else {
+            pendingTorrent = prepared
+          }
+        } catch (ce: CancellationException) {
+          TorrentStreamEngine.stopStream(deleteFiles = true)
+          resolveError = null
+        } catch (t: Throwable) {
+          errorDetails = t.stackTraceToString().take(2000)
+          resolveError = t.message?.takeIf { it.isNotBlank() } ?: "Failed to read .torrent file."
+        } finally {
+          resolving = false
+          resolveJob = null
+        }
+      }
+    }
+
+    // Open a network link: direct links launch immediately with zero blocking
+    // I/O; yt-dlp page links resolve first; magnet links stream via peers.
+    fun openNetworkLink(rawUrl: String, mode: OpenLinkMode) {
+      val url = firstLink(rawUrl) ?: rawUrl.trim()
+      if (url.isEmpty() || resolving) return
+      if (mode == OpenLinkMode.Torrent || TorrentStreamEngine.isMagnetLink(url)) {
+        openTorrentMagnet(url)
+        return
+      }
+      if (mode == OpenLinkMode.Direct) {
+        val resumeSeconds = savedLinks.firstOrNull { it.url == url }?.positionSeconds ?: 0
+        showUrlDialog = false
+        resolveError = null
+        errorDetails = null
+        context.startActivity(
+          playerIntent(context, url, ResolvedStream(url, null, emptyMap()), resumeSeconds),
+        )
+        val appCtx = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+          NetworkHistory.recordOpened(appCtx, url, null, ytdlp = false)
+        }
+        return
+      }
+      resolving = true
+      resolveError = null
+      errorDetails = null
+      resolveStatus = context.getString(R.string.home_resolving_ytdlp)
       resolveElapsed = 0
       resolveJob = scope.launch {
         val ticker = launch {
@@ -118,13 +271,9 @@ object HomeScreen : Screen {
         }
         try {
           val resumeSeconds = NetworkHistory.get(context, url)?.positionSeconds ?: 0
-          NetworkHistory.recordOpened(context, url, null, ytdlp)
-          val resolved = if (!ytdlp) {
-            ResolvedStream(url, null, emptyMap())
-          } else {
-            resolver.resolve(context, url) { resolveStatus = it }
-          }
-          NetworkHistory.recordOpened(context, url, resolved.title, ytdlp)
+          NetworkHistory.recordOpened(context, url, null, ytdlp = true)
+          val resolved = resolver.resolve(context, url) { resolveStatus = it }
+          NetworkHistory.recordOpened(context, url, resolved.title, ytdlp = true)
           showUrlDialog = false
           context.startActivity(playerIntent(context, url, resolved, resumeSeconds))
         } catch (e: CancellationException) {
@@ -322,12 +471,17 @@ object HomeScreen : Screen {
       val urlText = uri.text.toString()
       val candidateUrl = firstLink(urlText) ?: urlText.trim()
       val isUrlValid = urlText.isBlank() || isURLValid(candidateUrl)
-      // picked automatically for known video sites until he taps one himself
-      var chosenMode by remember { mutableStateOf<Boolean?>(null) }
-      val useYtDlp = chosenMode ?: needsYtDlp(candidateUrl)
+      // picked automatically until the user taps one explicitly
+      var chosenMode by remember { mutableStateOf<OpenLinkMode?>(null) }
+      val detectedMode = when {
+        TorrentStreamEngine.isMagnetLink(candidateUrl) -> OpenLinkMode.Torrent
+        needsYtDlp(candidateUrl) -> OpenLinkMode.YtDlp
+        else -> OpenLinkMode.Direct
+      }
+      val activeMode = chosenMode ?: detectedMode
       // Prefetch and cache yt-dlp / YouTube links in the background so tapping Open starts immediately.
-      LaunchedEffect(candidateUrl, useYtDlp, resolving) {
-        if (!resolving && useYtDlp && candidateUrl.isNotBlank() && isURLValid(candidateUrl) &&
+      LaunchedEffect(candidateUrl, activeMode, resolving) {
+        if (!resolving && activeMode == OpenLinkMode.YtDlp && candidateUrl.isNotBlank() && isURLValid(candidateUrl) &&
           (candidateUrl.startsWith("http://", ignoreCase = true) ||
             candidateUrl.startsWith("https://", ignoreCase = true))
         ) {
@@ -336,14 +490,22 @@ object HomeScreen : Screen {
         }
       }
       AlertDialog(
-        onDismissRequest = { if (resolving) { resolver.cancel(); resolveJob?.cancel() } else showUrlDialog = false },
+        onDismissRequest = {
+          if (resolving) {
+            resolver.cancel()
+            TorrentStreamEngine.stopStream(deleteFiles = true)
+            resolveJob?.cancel()
+          } else {
+            showUrlDialog = false
+          }
+        },
         title = { Text(stringResource(R.string.home_open_url)) },
         text = {
           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               state = uri,
               modifier = Modifier.fillMaxWidth(),
-              label = { Text(stringResource(R.string.home_url_input_label)) },
+              label = { Text("Video URL or magnet link") },
               supportingText = {
                 Text(
                   when {
@@ -360,17 +522,38 @@ object HomeScreen : Screen {
               lineLimits = TextFieldLineLimits.SingleLine,
               enabled = !resolving,
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              listOf(false to "Direct link", true to "yt-dlp").forEach { (value, label) ->
+            Row(
+              modifier = Modifier.horizontalScroll(rememberScrollState()),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              listOf(
+                OpenLinkMode.Direct to "Direct",
+                OpenLinkMode.YtDlp to "yt-dlp",
+                OpenLinkMode.Torrent to "Torrent",
+              ).forEach { (value, label) ->
                 Row(
                   modifier = Modifier
                     .clickable(enabled = !resolving) { chosenMode = value }
-                    .padding(end = 16.dp),
+                    .padding(end = 12.dp),
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  RadioButton(selected = useYtDlp == value, onClick = { chosenMode = value }, enabled = !resolving)
-                  Text(label)
+                  RadioButton(selected = activeMode == value, onClick = { chosenMode = value }, enabled = !resolving)
+                  Text(label, maxLines = 1)
                 }
+              }
+            }
+            if (activeMode == OpenLinkMode.Torrent) {
+              OutlinedButton(
+                onClick = {
+                  torrentFilePicker.launch(
+                    arrayOf("application/x-bittorrent", "application/octet-stream", "*/*"),
+                  )
+                },
+                enabled = !resolving,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("  Pick .torrent file", maxLines = 1, overflow = TextOverflow.Ellipsis)
               }
             }
             val details = errorDetails
@@ -401,7 +584,14 @@ object HomeScreen : Screen {
                   Row(
                     modifier = Modifier
                       .fillMaxWidth()
-                      .clickable(enabled = !resolving) { openNetworkLink(link.url, link.ytdlp) }
+                      .clickable(enabled = !resolving) {
+                        val mode = when {
+                          TorrentStreamEngine.isMagnetLink(link.url) -> OpenLinkMode.Torrent
+                          link.ytdlp -> OpenLinkMode.YtDlp
+                          else -> OpenLinkMode.Direct
+                        }
+                        openNetworkLink(link.url, mode)
+                      }
                       .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                   ) {
@@ -456,7 +646,7 @@ object HomeScreen : Screen {
         },
         confirmButton = {
           TextButton(
-            onClick = { openNetworkLink(uri.text.toString(), useYtDlp) },
+            onClick = { openNetworkLink(uri.text.toString(), activeMode) },
             enabled = uri.text.isNotBlank() && isUrlValid && !resolving,
           ) {
             Text(stringResource(R.string.home_open_url))
@@ -466,6 +656,7 @@ object HomeScreen : Screen {
           TextButton(onClick = {
             if (resolving) {
               resolver.cancel()
+              TorrentStreamEngine.stopStream(deleteFiles = true)
               resolveJob?.cancel()
             } else {
               showUrlDialog = false
@@ -476,6 +667,76 @@ object HomeScreen : Screen {
         },
       )
     }
+
+    pendingTorrent?.let { prepared ->
+      AlertDialog(
+        onDismissRequest = {
+          pendingTorrent = null
+          TorrentStreamEngine.stopStream(deleteFiles = true)
+        },
+        title = {
+          Text(
+            text = prepared.name,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        },
+        text = {
+          LazyColumn(
+            modifier = Modifier.heightIn(max = 320.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            items(prepared.videoFiles, key = { it.index }) { file ->
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable(enabled = !resolving) { launchTorrentFile(prepared, file) }
+                  .padding(vertical = 8.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Icon(
+                  Icons.Filled.Movie,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = formatSize(file.size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
+        },
+        confirmButton = {},
+        dismissButton = {
+          TextButton(onClick = {
+            pendingTorrent = null
+            TorrentStreamEngine.stopStream(deleteFiles = true)
+          }) {
+            Text(stringResource(R.string.generic_cancel))
+          }
+        },
+      )
+    }
+  }
+
+  private fun formatSize(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
+    return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
   }
 
   private fun formatClock(totalSeconds: Int): String {
@@ -492,6 +753,7 @@ object HomeScreen : Screen {
   // Basically a copy of:
   // https://github.com/mpv-android/mpv-android/blob/32cbff3cedea73b4616b34542cb95bf1d00504cc/app/src/main/java/is/xyz/mpv/Utils.kt#L406
   private fun isURLValid(url: String): Boolean {
+    if (TorrentStreamEngine.isMagnetLink(url)) return true
     val uri = url.toUri()
     return uri.isHierarchical && !uri.isRelative &&
       !(uri.host.isNullOrBlank() && uri.path.isNullOrBlank()) &&
@@ -505,6 +767,7 @@ object HomeScreen : Screen {
   }
 
   const val EXTRA_ORIGINAL_URL = "mpvkt_original_url"
+  const val EXTRA_IS_TORRENT = "mpvkt_is_torrent"
   const val EXTRA_AUDIO_URL = "mpvkt_audio_url"
   const val EXTRA_AUDIO_URLS = "mpvkt_audio_urls"
   const val EXTRA_AUDIO_TITLES = "mpvkt_audio_titles"

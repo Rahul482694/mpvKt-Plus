@@ -21,16 +21,21 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
@@ -43,7 +48,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -69,6 +76,7 @@ import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.preferences.preference.collectAsState
 import live.mehiz.mpvkt.preferences.preference.minusAssign
 import live.mehiz.mpvkt.preferences.preference.plusAssign
+import live.mehiz.mpvkt.torrent.TorrentStreamEngine
 import live.mehiz.mpvkt.ui.custombuttons.getButtons
 import live.mehiz.mpvkt.ui.home.HomeScreen
 import live.mehiz.mpvkt.ui.home.YtDlpResolver
@@ -206,6 +214,7 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
         val seekbar = createRef()
         val thumbnailPreview = createRef()
         val (playerUpdates) = createRefs()
+        val torrentPill = createRef()
 
         val isBrightnessSliderShown by viewModel.isBrightnessSliderShown.collectAsState()
         val isVolumeSliderShown by viewModel.isVolumeSliderShown.collectAsState()
@@ -520,6 +529,70 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
             onMoreClick = { onOpenSheet(Sheets.More) },
             onMoreLongClick = { onOpenPanel(Panels.VideoFilters) },
           )
+        }
+        // Compact torrent streaming telemetry pill (peers, speed, buffered %).
+        val torrentStats by TorrentStreamEngine.stats.collectAsState()
+        val showTorrentPill = torrentStats.active && (
+          (controlsShown && !areControlsLocked) ||
+            torrentStats.error != null ||
+            (torrentStats.bufferedPercent < 100 && torrentStats.downloadRateBps == 0L)
+          )
+        AnimatedVisibility(
+          visible = showTorrentPill,
+          enter = fadeIn(playerControlsEnterAnimationSpec()),
+          exit = fadeOut(playerControlsExitAnimationSpec()),
+          modifier = Modifier.constrainAs(torrentPill) {
+            top.linkTo(topLeftControls.bottom, spacing.smaller)
+            start.linkTo(parent.start)
+            end.linkTo(parent.end)
+          },
+        ) {
+          val isError = torrentStats.error != null
+          Surface(
+            shape = RoundedCornerShape(50),
+            color = if (isError) {
+              MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f)
+            } else {
+              Color.Black.copy(alpha = 0.72f)
+            },
+            contentColor = if (isError) MaterialTheme.colorScheme.onErrorContainer else Color.White,
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              if (!isError && torrentStats.bufferedPercent < 100 && torrentStats.downloadRateBps == 0L) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(12.dp),
+                  strokeWidth = 2.dp,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              } else {
+                Box(
+                  modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(
+                      if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    ),
+                )
+              }
+              val pillText = if (isError) {
+                torrentStats.error!!
+              } else {
+                val speed = formatTorrentSpeed(torrentStats.downloadRateBps)
+                val peersLabel = "${torrentStats.peers} ${if (torrentStats.peers == 1) "peer" else "peers"}"
+                "$peersLabel · $speed · ${torrentStats.bufferedPercent}% buffered"
+              }
+              Text(
+                text = pillText,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
         }
         // Bottom right controls
         val customButtonTitle by viewModel.primaryButtonTitle.collectAsState()
@@ -861,3 +934,9 @@ fun <T> playerControlsEnterAnimationSpec(): FiniteAnimationSpec<T> = tween(
   durationMillis = 100,
   easing = LinearOutSlowInEasing,
 )
+
+private fun formatTorrentSpeed(bytesPerSec: Long): String = when {
+  bytesPerSec < 1024L -> "$bytesPerSec B/s"
+  bytesPerSec < 1024L * 1024L -> String.format(java.util.Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
+  else -> String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+}

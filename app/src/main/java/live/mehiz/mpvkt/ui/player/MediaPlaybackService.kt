@@ -263,6 +263,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     scope.cancel()
     ioScope.cancel()
     runCatching { unregisterReceiver(noisyReceiver) }
+    live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
     mediaSession.release()
     abandonAudioFocus()
     playerManager.thumbnailer.close {
@@ -274,6 +275,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   // playback
   fun play(intent: Intent) {
     val path = getPlayableUri(intent) ?: return
+    if (!intent.getBooleanExtra(HomeScreen.EXTRA_IS_TORRENT, false)) {
+      live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
+    }
     saveDebounceJob?.cancel()
     if (fileName.isNotBlank()) saveState()
     fileLoaded = false
@@ -307,6 +311,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     if (isStopping) return
     isStopping = true
     saveState()
+    live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
     mediaSession.isActive = false
     if (fromOutside) _closeRequests.tryEmit(Unit)
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -413,22 +418,33 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     mpv.setOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
     mpv.setOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
 
+    // Fast-start options for direct links and remote streams: play as soon as
+    // the first frames arrive without waiting for a 5 MB probe or 5 s analyze.
+    mpv.setOptionString("demuxer-lavf-probesize", "1048576")
+    mpv.setOptionString("demuxer-lavf-analyzeduration", "1.0")
+    mpv.setOptionString("cache-pause-initial", "no")
+    mpv.setOptionString("cache-pause-wait", "0.5")
+    mpv.setOptionString("audio-wait-open", "0")
+    mpv.setOptionString("network-timeout", "15")
+    mpv.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2")
+
     // Background caching for network streams: keep fetching ahead while
     // paused or backgrounded, on disk, so jumping forward inside the
-    // cached range is instant and does not re-fetch. Local files are
-    // unaffected (mpv only caches network streams on disk). The cache
-    // directory is pruned to the Settings size cap on service start;
-    // stopping/closing playback stops fetching with the service.
+    // cached range is instant and does not re-fetch. Local files and the
+    // loopback torrent proxy are unaffected. Pruning runs asynchronously on
+    // ioScope so it never delays startup.
     if (backgroundCacheEnabled(this)) {
       val streamCacheDir = java.io.File(cacheDir, "mpv-stream-cache")
-      streamCacheDir.mkdirs()
-      pruneStreamCache(streamCacheDir, backgroundCacheMb(this))
+      val maxMb = backgroundCacheMb(this)
+      ioScope.launch {
+        streamCacheDir.mkdirs()
+        pruneStreamCache(streamCacheDir, maxMb)
+      }
       mpv.setOptionString("cache", "yes")
       mpv.setOptionString("cache-on-disk", "yes")
       mpv.setOptionString("cache-dir", streamCacheDir.path)
       mpv.setOptionString("demuxer-readahead-secs", "3600")
       mpv.setOptionString("cache-secs", "3600")
-      mpv.setOptionString("cache-pause-initial", "no")
     }
 
     val screenshotDir = android.os.Environment.getExternalStoragePublicDirectory(
@@ -641,6 +657,17 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     mpv.setPropertyString("http-header-fields", defaultHeaders)
     mpv.command("change-list", "audio-files", "clr", "")
     mpv.setPropertyString("force-media-title", intent.getStringExtra("title") ?: "")
+
+    val isTorrent = intent.getBooleanExtra(HomeScreen.EXTRA_IS_TORRENT, false)
+    if (isTorrent) {
+      mpv.setPropertyString("cache-on-disk", "no")
+      mpv.setPropertyString("demuxer-readahead-secs", "15")
+      mpv.setPropertyString("cache-secs", "15")
+    } else if (backgroundCacheEnabled(this)) {
+      mpv.setPropertyString("cache-on-disk", "yes")
+      mpv.setPropertyString("demuxer-readahead-secs", "3600")
+      mpv.setPropertyString("cache-secs", "3600")
+    }
 
     // Attach the primary audio URL before loadfile so audio starts immediately
     // on frame 1; additional dubs and captions are added after file load.

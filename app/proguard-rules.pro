@@ -41,3 +41,9 @@
 -dontwarn javax.script.**
 -keep class jdk.dynalink.** { *; }
 -dontwarn jdk.dynalink.**
+
+# libtorrent4j (direct in-app torrent streaming)
+-keep class org.libtorrent4j.** { *; }
+-keep class org.libtorrent4j.swig.** { *; }
+-keepclassmembers class * { native <methods>; }
+-dontwarn org.libtorrent4j.**

@@ -123,9 +123,15 @@ object SubtitlesPreferencesScreen : Screen {
             )
             WyzieKeyForm(
               key = wyzieKey,
-              onSave = {
-                preferences.wyzieKey.set(it.trim())
-                Toast.makeText(context, R.string.wyzie_key_saved, Toast.LENGTH_SHORT).show()
+              onSave = { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) {
+                  preferences.wyzieKey.delete()
+                  Toast.makeText(context, "Wyzie API key removed", Toast.LENGTH_SHORT).show()
+                } else {
+                  preferences.wyzieKey.set(trimmed)
+                  Toast.makeText(context, R.string.wyzie_key_saved, Toast.LENGTH_SHORT).show()
+                }
               },
             )
           }

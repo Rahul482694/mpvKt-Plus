@@ -24,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,15 +47,23 @@ import androidx.compose.foundation.lazy.items as listItems
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material.icons.filled.ViewModule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -140,7 +149,30 @@ internal data class MediaLibraryItem(
   val pathIsReal: Boolean = false,
 )
 
-private enum class HomeLayout { Grid, List }
+private enum class HomeLayout { Grid, List, Folder }
+
+private enum class HomeSort(val label: String, val ascLabel: String, val descLabel: String) {
+  Date("Date", "Oldest first", "Newest first"),
+  Name("Name", "A to Z", "Z to A"),
+  Size("Size", "Smallest first", "Largest first"),
+  Duration("Duration", "Shortest first", "Longest first"),
+}
+
+private enum class HomeFilter(val label: String) {
+  All("All videos"),
+  Unwatched("Unwatched"),
+  InProgress("In progress"),
+  Watched("Watched"),
+}
+
+private data class FolderEntry(
+  val name: String,
+  val fullPath: String,
+  val videoCount: Int,
+  val totalSize: Long,
+  val latestModified: Long,
+  val maxDuration: Long,
+)
 
 private sealed interface MediaLibraryState {
   data object Loading : MediaLibraryState
@@ -176,6 +208,7 @@ internal fun MediaLibrary(
   onSelectionBarChange: (MediaSelectionBarState?) -> Unit = {},
 ) {
   val context = LocalContext.current
+  val homePrefs = remember { context.getSharedPreferences("home", Context.MODE_PRIVATE) }
   var state by remember { mutableStateOf<MediaLibraryState>(MediaLibraryState.Loading) }
   var refreshKey by remember { mutableIntStateOf(0) }
   var query by remember { mutableStateOf("") }
@@ -184,11 +217,29 @@ internal fun MediaLibrary(
   val scope = rememberCoroutineScope()
   var layout by remember {
     mutableStateOf(
-      if (context.getSharedPreferences("home", Context.MODE_PRIVATE)
-          .getString("layout", "grid") == "list"
-      ) HomeLayout.List else HomeLayout.Grid,
+      when (homePrefs.getString("layout", "grid")) {
+        "list" -> HomeLayout.List
+        "folder" -> HomeLayout.Folder
+        else -> HomeLayout.Grid
+      },
     )
   }
+  var sortBy by remember {
+    mutableStateOf(
+      runCatching { HomeSort.valueOf(homePrefs.getString("sort", HomeSort.Date.name) ?: HomeSort.Date.name) }
+        .getOrDefault(HomeSort.Date),
+    )
+  }
+  var sortAsc by remember { mutableStateOf(homePrefs.getBoolean("sort_asc", false)) }
+  var filterBy by remember {
+    mutableStateOf(
+      runCatching { HomeFilter.valueOf(homePrefs.getString("filter", HomeFilter.All.name) ?: HomeFilter.All.name) }
+        .getOrDefault(HomeFilter.All),
+    )
+  }
+  var currentFolder by rememberSaveable { mutableStateOf("") }
+  var showViewMenu by remember { mutableStateOf(false) }
+  var showSortMenu by remember { mutableStateOf(false) }
   var selectedUriList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
   val selectedUris = selectedUriList.toSet()
   var infoItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
@@ -1049,13 +1100,36 @@ internal fun MediaLibrary(
   }
 
   val loadedItems = (state as? MediaLibraryState.Loaded)?.items.orEmpty()
-  val filteredItems = remember(loadedItems, query) {
-    if (query.isBlank()) {
-      loadedItems
+  val filteredItems = remember(loadedItems, query, sortBy, sortAsc, filterBy, playbackPositions) {
+    val q = query.trim()
+    val matched = loadedItems.filter { item ->
+      val nameOk = q.isEmpty() || item.name.contains(q, ignoreCase = true)
+      val watched = isWatched(item, playbackPositions)
+      val progress = progressFraction(item, playbackPositions)
+      val filterOk = when (filterBy) {
+        HomeFilter.All -> true
+        HomeFilter.Unwatched -> !watched && progress == null
+        HomeFilter.InProgress -> !watched && progress != null
+        HomeFilter.Watched -> watched
+      }
+      nameOk && filterOk
+    }
+    val comparator = when (sortBy) {
+      HomeSort.Date -> compareBy<MediaLibraryItem> { it.dateModified }
+      HomeSort.Name -> compareBy<MediaLibraryItem> { it.name.lowercase() }
+      HomeSort.Size -> compareBy<MediaLibraryItem> { it.size }
+      HomeSort.Duration -> compareBy<MediaLibraryItem> { it.duration ?: 0L }
+    }
+    if (sortAsc) matched.sortedWith(comparator) else matched.sortedWith(comparator.reversed())
+  }
+  val folderLevel = remember(filteredItems, currentFolder, sortBy, sortAsc, layout) {
+    if (layout == HomeLayout.Folder) {
+      buildFolderLevel(filteredItems, currentFolder, sortBy, sortAsc)
     } else {
-      loadedItems.filter { it.name.contains(query.trim(), ignoreCase = true) }
+      FolderLevel(emptyList(), filteredItems)
     }
   }
+  val visibleItems = if (layout == HomeLayout.Folder) folderLevel.videos else filteredItems
   val selectedItems = remember(loadedItems, selectedUriList) {
     if (selectedUriList.isEmpty()) emptyList()
     else {
@@ -1065,6 +1139,25 @@ internal fun MediaLibrary(
   }
   val inSelectionMode = selectedItems.isNotEmpty()
   BackHandler(enabled = inSelectionMode) { selectedUriList = emptyList() }
+  BackHandler(enabled = !inSelectionMode && layout == HomeLayout.Folder && currentFolder.isNotEmpty()) {
+    currentFolder = currentFolder.substringBeforeLast('/', "")
+  }
+
+  // If the current folder becomes empty (e.g., all videos deleted), step up until non-empty or root.
+  LaunchedEffect(layout, currentFolder, loadedItems) {
+    if (layout == HomeLayout.Folder && currentFolder.isNotEmpty() && loadedItems.isNotEmpty()) {
+      var candidate = currentFolder
+      while (candidate.isNotEmpty()) {
+        val hasAny = loadedItems.any { item ->
+          val rel = relativeFolderPath(item)
+          rel == candidate || rel.startsWith("$candidate/")
+        }
+        if (hasAny) break
+        candidate = candidate.substringBeforeLast('/', "")
+      }
+      if (candidate != currentFolder) currentFolder = candidate
+    }
+  }
 
   fun toggleItemSelection(item: MediaLibraryItem) {
     val key = item.uri.toString()
@@ -1076,8 +1169,8 @@ internal fun MediaLibrary(
   }
 
   val selectionBarState = if (inSelectionMode) {
-    val filteredUris = filteredItems.map { it.uri.toString() }
-    val allSelected = filteredUris.isNotEmpty() && filteredUris.all { it in selectedUris }
+    val visibleUris = visibleItems.map { it.uri.toString() }
+    val allSelected = visibleUris.isNotEmpty() && visibleUris.all { it in selectedUris }
     val single = selectedItems.singleOrNull()
     val singleWatched = single?.let { isWatched(it, playbackPositions) } ?: false
     val singleProgress = single?.let { progressFraction(it, playbackPositions) }
@@ -1110,7 +1203,7 @@ internal fun MediaLibrary(
         selectedUriList = if (allSelected) {
           emptyList()
         } else {
-          (selectedUriList + filteredUris).distinct()
+          (selectedUriList + visibleUris).distinct()
         }
       },
       onShare = { shareItems(selectedItems) },
@@ -1161,38 +1254,157 @@ internal fun MediaLibrary(
 
   Column(modifier = modifier.fillMaxSize()) {
     Row(
-      modifier = Modifier.fillMaxWidth(),
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(end = MaterialTheme.spacing.smaller),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-    OutlinedTextField(
-      value = query,
-      onValueChange = { query = it },
-      placeholder = { Text(stringResource(R.string.home_search_videos)) },
-      leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-      singleLine = true,
-      shape = RoundedCornerShape(50),
-      modifier = Modifier
-        .weight(1f)
-        .padding(start = MaterialTheme.spacing.medium, top = MaterialTheme.spacing.smaller, bottom = MaterialTheme.spacing.smaller),
-    )
-    IconButton(onClick = {
-      layout = if (layout == HomeLayout.Grid) HomeLayout.List else HomeLayout.Grid
-      context.getSharedPreferences("home", Context.MODE_PRIVATE).edit()
-        .putString("layout", if (layout == HomeLayout.List) "list" else "grid").apply()
-    }) {
-      Icon(
-        imageVector = if (layout == HomeLayout.Grid) {
-          Icons.Filled.ViewList
-        } else {
-          Icons.Filled.ViewModule
-        },
-        contentDescription = if (layout == HomeLayout.Grid) {
-          "Switch to list view"
-        } else {
-          "Switch to grid view"
-        },
+      OutlinedTextField(
+        value = query,
+        onValueChange = { query = it },
+        placeholder = { Text(stringResource(R.string.home_search_videos)) },
+        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+        singleLine = true,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+          .weight(1f)
+          .padding(
+            start = MaterialTheme.spacing.medium,
+            top = MaterialTheme.spacing.smaller,
+            bottom = MaterialTheme.spacing.smaller,
+          ),
       )
+      Box {
+        IconButton(onClick = { showViewMenu = true }) {
+          Icon(
+            imageVector = when (layout) {
+              HomeLayout.Grid -> Icons.Filled.ViewModule
+              HomeLayout.List -> Icons.Filled.ViewList
+              HomeLayout.Folder -> Icons.Filled.Folder
+            },
+            contentDescription = "Change view",
+          )
+        }
+        DropdownMenu(
+          expanded = showViewMenu,
+          onDismissRequest = { showViewMenu = false },
+        ) {
+          listOf(
+            Triple(HomeLayout.Grid, "Grid view", Icons.Filled.ViewModule),
+            Triple(HomeLayout.List, "List view", Icons.Filled.ViewList),
+            Triple(HomeLayout.Folder, "Folder view", Icons.Filled.Folder),
+          ).forEach { (option, label, icon) ->
+            DropdownMenuItem(
+              text = { Text(label) },
+              leadingIcon = { Icon(icon, contentDescription = null) },
+              trailingIcon = {
+                if (layout == option) Icon(Icons.Filled.Check, contentDescription = null)
+              },
+              onClick = {
+                showViewMenu = false
+                layout = option
+                if (option != HomeLayout.Folder) currentFolder = ""
+                homePrefs.edit().putString("layout", option.name.lowercase()).apply()
+              },
+            )
+          }
+        }
+      }
+      Box {
+        IconButton(onClick = { showSortMenu = true }) {
+          Box {
+            Icon(
+              imageVector = Icons.Filled.FilterList,
+              contentDescription = "Sort and filter",
+            )
+            if (filterBy != HomeFilter.All) {
+              Box(
+                modifier = Modifier
+                  .align(Alignment.TopEnd)
+                  .size(8.dp)
+                  .clip(CircleShape)
+                  .background(MaterialTheme.colorScheme.primary),
+              )
+            }
+          }
+        }
+        DropdownMenu(
+          expanded = showSortMenu,
+          onDismissRequest = { showSortMenu = false },
+        ) {
+          HomeSort.entries.forEach { option ->
+            DropdownMenuItem(
+              text = { Text(option.label) },
+              trailingIcon = {
+                if (sortBy == option) Icon(Icons.Filled.Check, contentDescription = null)
+              },
+              onClick = {
+                if (sortBy == option) {
+                  sortAsc = !sortAsc
+                } else {
+                  sortBy = option
+                  sortAsc = option == HomeSort.Name
+                }
+                homePrefs.edit()
+                  .putString("sort", sortBy.name)
+                  .putBoolean("sort_asc", sortAsc)
+                  .apply()
+              },
+            )
+          }
+          DropdownMenuItem(
+            text = { Text(if (sortAsc) sortBy.ascLabel else sortBy.descLabel) },
+            leadingIcon = { Icon(Icons.Filled.SwapVert, contentDescription = null) },
+            onClick = {
+              sortAsc = !sortAsc
+              homePrefs.edit().putBoolean("sort_asc", sortAsc).apply()
+            },
+          )
+          HorizontalDivider()
+          HomeFilter.entries.forEach { option ->
+            DropdownMenuItem(
+              text = { Text(option.label) },
+              trailingIcon = {
+                if (filterBy == option) Icon(Icons.Filled.Check, contentDescription = null)
+              },
+              onClick = {
+                filterBy = option
+                homePrefs.edit().putString("filter", option.name).apply()
+                showSortMenu = false
+              },
+            )
+          }
+        }
+      }
     }
+    if (layout == HomeLayout.Folder && currentFolder.isNotEmpty()) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clickable { currentFolder = currentFolder.substringBeforeLast('/', "") }
+          .padding(horizontal = MaterialTheme.spacing.smaller, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        IconButton(
+          onClick = { currentFolder = currentFolder.substringBeforeLast('/', "") },
+          modifier = Modifier.size(36.dp),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = "Parent folder",
+          )
+        }
+        Text(
+          text = currentFolder.replace("/", " / "),
+          style = MaterialTheme.typography.titleSmall,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier
+            .weight(1f)
+            .padding(end = MaterialTheme.spacing.medium),
+        )
+      }
     }
     Box(modifier = Modifier.fillMaxSize()) {
       when (state) {
@@ -1224,8 +1436,8 @@ internal fun MediaLibrary(
           if (filteredItems.isEmpty()) {
             MediaLibraryMessage(stringResource(R.string.home_media_no_results))
           } else {
-            if (layout == HomeLayout.Grid) {
-              LazyVerticalGrid(
+            when (layout) {
+              HomeLayout.Grid -> LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -1252,8 +1464,7 @@ internal fun MediaLibrary(
                   )
                 }
               }
-            } else {
-              LazyColumn(
+              HomeLayout.List -> LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                   start = MaterialTheme.spacing.medium,
@@ -1264,6 +1475,37 @@ internal fun MediaLibrary(
                 verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
               ) {
                 listItems(filteredItems, key = { it.uri.toString() }) { item ->
+                  MediaLibraryRow(
+                    item = item,
+                    watched = isWatched(item, playbackPositions),
+                    progress = progressFraction(item, playbackPositions),
+                    selectionMode = inSelectionMode,
+                    selected = item.uri.toString() in selectedUris,
+                    onClick = {
+                      if (inSelectionMode) toggleItemSelection(item)
+                      else HomeScreen.playFile(item.uri.toString(), context)
+                    },
+                    onLongClick = { toggleItemSelection(item) },
+                  )
+                }
+              }
+              HomeLayout.Folder -> LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                  start = MaterialTheme.spacing.medium,
+                  end = MaterialTheme.spacing.medium,
+                  top = MaterialTheme.spacing.smaller,
+                  bottom = 96.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.smaller),
+              ) {
+                listItems(folderLevel.folders, key = { "folder:${it.fullPath}" }) { folder ->
+                  FolderRow(
+                    folder = folder,
+                    onClick = { currentFolder = folder.fullPath },
+                  )
+                }
+                listItems(folderLevel.videos, key = { it.uri.toString() }) { item ->
                   MediaLibraryRow(
                     item = item,
                     watched = isWatched(item, playbackPositions),
@@ -1984,4 +2226,137 @@ private fun Long.asHumanReadableByteCountBin(): String {
     value / 1024.0,
     units.current(),
   )
+}
+
+private data class FolderLevel(
+  val folders: List<FolderEntry>,
+  val videos: List<MediaLibraryItem>,
+)
+
+/**
+ * Normalizes a video's parent directory relative to primary external storage
+ * (e.g. "/storage/emulated/0/Movies/Torrent/a.mp4" -> "Movies/Torrent").
+ */
+private fun relativeFolderPath(item: MediaLibraryItem): String {
+  val root = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+  val raw = item.filePath?.let { path ->
+    val parent = path.substringBeforeLast('/', "")
+    when {
+      parent == root -> ""
+      parent.startsWith("$root/") -> parent.removePrefix("$root/")
+      parent.startsWith("/storage/emulated/0/") -> parent.removePrefix("/storage/emulated/0/")
+      parent == "/storage/emulated/0" -> ""
+      else -> parent.trim('/')
+    }
+  } ?: item.path.orEmpty().trim('/')
+  return raw.replace('\\', '/').trim('/')
+}
+
+/**
+ * Builds one level of the nested folder tree from already-filtered & sorted [items].
+ * Only non-empty folders (containing matching videos directly or in subfolders) are returned.
+ */
+private fun buildFolderLevel(
+  items: List<MediaLibraryItem>,
+  currentFolder: String,
+  sortBy: HomeSort,
+  sortAsc: Boolean,
+): FolderLevel {
+  val prefix = if (currentFolder.isEmpty()) "" else "$currentFolder/"
+  val directVideos = mutableListOf<MediaLibraryItem>()
+  val childAgg = linkedMapOf<String, MutableList<MediaLibraryItem>>()
+
+  for (item in items) {
+    val rel = relativeFolderPath(item)
+    when {
+      rel == currentFolder -> directVideos += item
+      prefix.isEmpty() && rel.isNotEmpty() -> {
+        val nextSegment = rel.substringBefore('/')
+        childAgg.getOrPut(nextSegment) { mutableListOf() } += item
+      }
+      prefix.isNotEmpty() && rel.startsWith(prefix) -> {
+        val remainder = rel.removePrefix(prefix)
+        val nextSegment = remainder.substringBefore('/')
+        if (nextSegment.isNotEmpty()) {
+          val fullChild = "$currentFolder/$nextSegment"
+          childAgg.getOrPut(fullChild) { mutableListOf() } += item
+        }
+      }
+    }
+  }
+
+  val folders = childAgg.map { (fullPath, nestedItems) ->
+    FolderEntry(
+      name = fullPath.substringAfterLast('/'),
+      fullPath = fullPath,
+      videoCount = nestedItems.size,
+      totalSize = nestedItems.sumOf { it.size },
+      latestModified = nestedItems.maxOfOrNull { it.dateModified } ?: 0L,
+      maxDuration = nestedItems.maxOfOrNull { it.duration ?: 0L } ?: 0L,
+    )
+  }
+  val comparator = when (sortBy) {
+    HomeSort.Date -> compareBy<FolderEntry> { it.latestModified }
+    HomeSort.Name -> compareBy<FolderEntry> { it.name.lowercase() }
+    HomeSort.Size -> compareBy<FolderEntry> { it.totalSize }
+    HomeSort.Duration -> compareBy<FolderEntry> { it.maxDuration }
+  }
+  val sortedFolders = if (sortAsc) folders.sortedWith(comparator) else folders.sortedWith(comparator.reversed())
+  return FolderLevel(folders = sortedFolders, videos = directVideos)
+}
+
+@Composable
+private fun FolderRow(
+  folder: FolderEntry,
+  onClick: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(10.dp))
+      .clickable(onClick = onClick)
+      .padding(vertical = 6.dp, horizontal = 2.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(
+      modifier = Modifier
+        .width(88.dp)
+        .height(54.dp)
+        .clip(RoundedCornerShape(8.dp))
+        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = Icons.Filled.Folder,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(32.dp),
+      )
+    }
+    Column(
+      modifier = Modifier
+        .weight(1f)
+        .padding(start = MaterialTheme.spacing.smaller),
+    ) {
+      Text(
+        text = folder.name,
+        color = MaterialTheme.colorScheme.onSurface,
+        style = MaterialTheme.typography.bodyMedium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = if (folder.videoCount == 1) "1 video" else "${folder.videoCount} videos",
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    Icon(
+      imageVector = Icons.Filled.ChevronRight,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+  }
 }
