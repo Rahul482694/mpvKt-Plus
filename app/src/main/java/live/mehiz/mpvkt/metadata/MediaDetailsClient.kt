@@ -146,12 +146,12 @@ object MediaDetailsClient {
     }
   }
 
-  fun isOnWifi(context: Context): Boolean {
+  fun isOnWifi(context: Context): Boolean = runCatching {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
     val net = cm.activeNetwork ?: return false
     val caps = cm.getNetworkCapabilities(net) ?: return false
-    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-  }
+    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+  }.getOrDefault(false)
 
   fun readCached(context: Context, fileName: String): FullMediaDetails? = synchronized(lock) {
     val f = cacheFile(context, fileName)
