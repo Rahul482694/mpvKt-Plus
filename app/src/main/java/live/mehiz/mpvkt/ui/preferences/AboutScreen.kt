@@ -100,6 +100,7 @@ object AboutScreen : Screen {
         }
         HorizontalDivider()
         ProvidePreferenceLocals {
+          var devTaps by remember { mutableStateOf(0) }
           Preference(
             title = { Text(text = stringResource(id = R.string.pref_about_app_version)) },
             summary = {
@@ -113,6 +114,20 @@ object AboutScreen : Screen {
             },
             onClick = {
               clipboard.setText(AnnotatedString(collectDeviceInfo()))
+              val prefs = live.mehiz.mpvkt.App.graph.playerPreferences
+              if (!prefs.developerOptionsEnabled.get()) {
+                devTaps++
+                val left = 7 - devTaps
+                when {
+                  left <= 0 -> {
+                    prefs.developerOptionsEnabled.set(true)
+                    Toast.makeText(context, "Developer options unlocked!", Toast.LENGTH_SHORT).show()
+                  }
+                  left <= 4 -> {
+                    Toast.makeText(context, "$left more taps to unlock Developer options", Toast.LENGTH_SHORT).show()
+                  }
+                }
+              }
             },
           )
           val scope = rememberCoroutineScope()

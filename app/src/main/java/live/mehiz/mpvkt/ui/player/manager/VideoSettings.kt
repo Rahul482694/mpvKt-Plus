@@ -315,9 +315,51 @@ class VideoSettings(
   }
 
   fun setStatisticsPage(page: Int) {
-    if ((page == 0) xor (statisticsPage.value == 0)) mpv.command("script-binding", "stats/display-stats-toggle")
-    if (page != 0) mpv.command("script-binding", "stats/display-page-$page")
+    val prev = statisticsPage.value
+    val prevNative = prev >= 2
+    val nextNative = page >= 2
+    if (nextNative xor prevNative) mpv.command("script-binding", "stats/display-stats-toggle")
+    if (nextNative) mpv.command("script-binding", "stats/display-page-$page")
     advancedPreferences.enabledStatisticsPage.set(page)
+  }
+
+  private val _abLoopA = MutableStateFlow<Float?>(null)
+  val abLoopA: StateFlow<Float?> = _abLoopA.asStateFlow()
+
+  private val _abLoopB = MutableStateFlow<Float?>(null)
+  val abLoopB: StateFlow<Float?> = _abLoopB.asStateFlow()
+
+  fun toggleAbLoop() {
+    val pos = runCatching { mpv.getPropertyDouble("time-pos")?.toFloat() }.getOrNull() ?: return
+    val a = _abLoopA.value
+    val b = _abLoopB.value
+    when {
+      a == null -> {
+        _abLoopA.value = pos
+        _abLoopB.value = null
+        runCatching { mpv.setPropertyDouble("ab-loop-a", pos.toDouble()) }
+        runCatching { mpv.setPropertyString("ab-loop-b", "no") }
+      }
+      b == null -> {
+        val start = minOf(a, pos)
+        val end = maxOf(a, pos)
+        if (end - start < 0.5f) return
+        _abLoopA.value = start
+        _abLoopB.value = end
+        runCatching { mpv.setPropertyDouble("ab-loop-a", start.toDouble()) }
+        runCatching { mpv.setPropertyDouble("ab-loop-b", end.toDouble()) }
+      }
+      else -> clearAbLoop()
+    }
+  }
+
+  fun clearAbLoop() {
+    _abLoopA.value = null
+    _abLoopB.value = null
+    if (mpv.isInitialized) {
+      runCatching { mpv.setPropertyString("ab-loop-a", "no") }
+      runCatching { mpv.setPropertyString("ab-loop-b", "no") }
+    }
   }
 
   fun setAspect(aspect: VideoAspect, displayRatio: Double) {

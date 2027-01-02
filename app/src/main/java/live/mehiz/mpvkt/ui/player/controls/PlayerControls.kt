@@ -43,6 +43,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import android.content.Intent
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -68,16 +73,24 @@ import dev.vivvvek.seeker.Segment
 import `is`.xyz.mpv.Utils
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.update
 import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.preferences.preference.collectAsState
 import live.mehiz.mpvkt.preferences.preference.minusAssign
 import live.mehiz.mpvkt.preferences.preference.plusAssign
+import live.mehiz.mpvkt.queue.PlaybackQueue
+import live.mehiz.mpvkt.queue.QueueItem
+import live.mehiz.mpvkt.skip.SkipKind
+import live.mehiz.mpvkt.skip.SkipSegment
+import live.mehiz.mpvkt.skip.SkipTimingsResolver
 import live.mehiz.mpvkt.torrent.TorrentStreamEngine
 import live.mehiz.mpvkt.ui.custombuttons.getButtons
+import live.mehiz.mpvkt.ui.download.DownloadCustomizeDialog
 import live.mehiz.mpvkt.ui.home.HomeScreen
 import live.mehiz.mpvkt.ui.home.YtDlpResolver
 import live.mehiz.mpvkt.ui.home.maxHeight
@@ -99,6 +112,7 @@ import live.mehiz.mpvkt.ui.player.controls.components.TextPlayerUpdate
 import live.mehiz.mpvkt.ui.player.controls.components.ThumbnailPreview
 import live.mehiz.mpvkt.ui.player.controls.components.VolumeSlider
 import live.mehiz.mpvkt.ui.player.controls.components.panels.SubColorType
+import live.mehiz.mpvkt.ui.player.controls.components.sheets.QueuePickerSheet
 import live.mehiz.mpvkt.ui.player.controls.components.sheets.toFixed
 import live.mehiz.mpvkt.ui.theme.playerRippleConfiguration
 import live.mehiz.mpvkt.ui.theme.spacing
@@ -143,6 +157,104 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
   val decoder by playerManager.video.decoder.collectAsState()
   val playerTimeToDisappear by playerPreferences.playerTimeToDisappear.collectAsState()
   val chapters by playback.chapters.collectAsState()
+  val eofReached by playback.eofReached.collectAsState()
+  val abLoopA by playerManager.video.abLoopA.collectAsState()
+  val abLoopB by playerManager.video.abLoopB.collectAsState()
+  val autoNextEnabled by playerPreferences.autoNextEpisode.collectAsState()
+  val skipIntroEnabled by playerPreferences.skipIntroOutro.collectAsState()
+  val context = LocalContext.current
+  val hostActivity = LocalActivity.current
+  val currentUriString = hostActivity?.intent?.dataString
+  val originalUrlExtra = hostActivity?.intent?.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
+  val isTorrentIntent = hostActivity?.intent?.getBooleanExtra(HomeScreen.EXTRA_IS_TORRENT, false) == true
+  val isPrivateIntent = hostActivity?.intent?.getBooleanExtra(HomeScreen.EXTRA_IS_PRIVATE, false) == true
+  val mediaTitleForFeatures by playback.mediaTitle.collectAsState()
+
+  LaunchedEffect(Unit) { PlaybackQueue.ensureLoaded(context) }
+  val queueItems by PlaybackQueue.items.collectAsState()
+  var showQueueSheet by remember { mutableStateOf(false) }
+  var showDownloadDialog by remember { mutableStateOf(false) }
+
+  var nextItem by remember { mutableStateOf<QueueItem?>(null) }
+  var prevItem by remember { mutableStateOf<QueueItem?>(null) }
+  var autoNextCancelled by remember(currentUriString) { mutableStateOf(false) }
+  var eofHandledFor by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(currentUriString, queueItems, autoNextEnabled, isPrivateIntent) {
+    if (isPrivateIntent) {
+      nextItem = null
+      prevItem = null
+      return@LaunchedEffect
+    }
+    val qNext = PlaybackQueue.nextInQueue(currentUriString)
+    val qPrev = PlaybackQueue.prevInQueue(currentUriString)
+    if (qNext != null || qPrev != null || !autoNextEnabled) {
+      nextItem = qNext
+      prevItem = qPrev
+    } else {
+      val (fPrev, fNext) = withContext(Dispatchers.IO) {
+        PlaybackQueue.neighborInFolder(context, currentUriString, -1) to
+          PlaybackQueue.neighborInFolder(context, currentUriString, +1)
+      }
+      prevItem = fPrev
+      nextItem = fNext
+    }
+  }
+
+  fun playQueueItem(item: QueueItem) {
+    val i = Intent(Intent.ACTION_VIEW, PlaybackQueue.toUri(item)).apply {
+      setClass(context, PlayerActivity::class.java)
+      putExtra("title", item.title)
+    }
+    context.startActivity(i)
+  }
+
+  LaunchedEffect(eofReached, nextItem, autoNextCancelled, currentUriString) {
+    if (!eofReached || currentUriString == null || eofHandledFor == currentUriString) return@LaunchedEffect
+    eofHandledFor = currentUriString
+    val target = nextItem
+    if (target != null && !autoNextCancelled) {
+      playQueueItem(target)
+    } else if (playerPreferences.closeAfterReachingEndOfVideo.get()) {
+      onBackPress()
+    }
+  }
+
+  // Netflix-style automatic Skip Intro / Recap / Outro button (never auto-skips).
+  var skipSegments by remember(currentUriString, mediaTitleForFeatures) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+  LaunchedEffect(skipIntroEnabled, mediaTitleForFeatures, chapters, duration, isPrivateIntent) {
+    if (!skipIntroEnabled || isPrivateIntent || duration <= 10) {
+      skipSegments = emptyList()
+      return@LaunchedEffect
+    }
+    skipSegments = SkipTimingsResolver.resolve(
+      context = context,
+      mediaTitle = mediaTitleForFeatures,
+      chapters = chapters,
+      durationSec = duration.toDouble(),
+      json = App.graph.json,
+    )
+  }
+  val activeSkipSegment = remember(skipSegments, position, skipIntroEnabled) {
+    if (!skipIntroEnabled) null
+    else skipSegments.firstOrNull { position.toDouble() in it.startSec..<it.endSec }
+  }
+  var skipAutoVisible by remember { mutableStateOf(false) }
+  var lastEnteredSkipKey by remember(currentUriString) { mutableStateOf<String?>(null) }
+  LaunchedEffect(activeSkipSegment) {
+    if (activeSkipSegment == null) {
+      skipAutoVisible = false
+      lastEnteredSkipKey = null
+    } else {
+      val key = "${activeSkipSegment.kind.name}:${activeSkipSegment.startSec}"
+      if (key != lastEnteredSkipKey) {
+        lastEnteredSkipKey = key
+        skipAutoVisible = true
+        delay(3000)
+        skipAutoVisible = false
+      }
+    }
+  }
   val onOpenSheet: (Sheets) -> Unit = {
     viewModel.sheetShown.update { _ -> it }
     if (it == Sheets.None) {
@@ -215,6 +327,7 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
         val thumbnailPreview = createRef()
         val (playerUpdates) = createRefs()
         val torrentPill = createRef()
+        val actionPill = createRef()
 
         val isBrightnessSliderShown by viewModel.isBrightnessSliderShown.collectAsState()
         val isVolumeSliderShown by viewModel.isVolumeSliderShown.collectAsState()
@@ -390,19 +503,41 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
               )
             }
 
-            controlsShown && !areControlsLocked -> Image(
-              painter = rememberAnimatedVectorPainter(icon, !paused),
-              modifier = Modifier
-                .size(96.dp)
-                .clip(CircleShape)
-                .clickable(
-                  interaction,
-                  ripple(),
-                  onClick = viewModel::pauseUnpause,
+            controlsShown && !areControlsLocked -> {
+              val showSwitchButtons = nextItem != null || prevItem != null
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+              ) {
+                if (showSwitchButtons && prevItem != null) {
+                  ControlsButton(
+                    icon = Icons.Filled.SkipPrevious,
+                    title = "Previous",
+                    onClick = { prevItem?.let(::playQueueItem) },
+                  )
+                }
+                Image(
+                  painter = rememberAnimatedVectorPainter(icon, !paused),
+                  modifier = Modifier
+                    .size(96.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                      interaction,
+                      ripple(),
+                      onClick = viewModel::pauseUnpause,
+                    )
+                    .padding(MaterialTheme.spacing.medium),
+                  contentDescription = null,
                 )
-                .padding(MaterialTheme.spacing.medium),
-              contentDescription = null,
-            )
+                if (showSwitchButtons && nextItem != null) {
+                  ControlsButton(
+                    icon = Icons.Filled.SkipNext,
+                    title = "Next",
+                    onClick = { nextItem?.let(::playQueueItem) },
+                  )
+                }
+              }
+            }
           }
         }
         AnimatedVisibility(
@@ -439,7 +574,79 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
             durationTimerOnCLick = { playerPreferences.invertDuration.set(!invertDuration) },
             positionTimerOnClick = {},
             chapters = chapters,
+            abLoopA = abLoopA,
+            abLoopB = abLoopB,
           )
+        }
+        // Netflix-style Skip Intro / Recap / Outro button OR Auto-Next episode notice near EOF.
+        val nearEndTarget = if (
+          nextItem != null && !autoNextCancelled && duration > 15 && position >= duration - 10 && position < duration
+        ) {
+          nextItem
+        } else {
+          null
+        }
+        val showSkipPill = activeSkipSegment != null && (skipAutoVisible || controlsShown) && !areControlsLocked
+        AnimatedVisibility(
+          visible = showSkipPill || nearEndTarget != null,
+          enter = fadeIn(playerControlsEnterAnimationSpec()),
+          exit = fadeOut(playerControlsExitAnimationSpec()),
+          modifier = Modifier.zIndex(2f).constrainAs(actionPill) {
+            bottom.linkTo(bottomRightControls.top, spacing.small)
+            end.linkTo(parent.end)
+          },
+        ) {
+          val skip = activeSkipSegment
+          if (showSkipPill && skip != null) {
+            val isOutroWithNext = skip.kind == SkipKind.Outro && nextItem != null
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = Color.White,
+              contentColor = Color.Black,
+              shadowElevation = 6.dp,
+              modifier = Modifier.clickable {
+                skipAutoVisible = false
+                if (isOutroWithNext) {
+                  nextItem?.let(::playQueueItem)
+                } else {
+                  viewModel.seekTo(skip.endSec.roundToInt(), true)
+                }
+              },
+            ) {
+              Text(
+                text = if (isOutroWithNext) "Next Episode" else skip.kind.label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+              )
+            }
+          } else if (nearEndTarget != null) {
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = Color.Black.copy(alpha = 0.82f),
+              contentColor = Color.White,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "Next: ${nearEndTarget.title}",
+                  style = MaterialTheme.typography.labelMedium,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+                TextButton(onClick = { playQueueItem(nearEndTarget) }) {
+                  Text("Play", color = MaterialTheme.colorScheme.primary)
+                }
+                TextButton(onClick = { autoNextCancelled = true }) {
+                  Text("Cancel", color = Color.White.copy(alpha = 0.85f))
+                }
+              }
+            }
+          }
         }
         ThumbnailPreview(
           thumbnailer = thumbnailer,
@@ -480,6 +687,7 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
           TopLeftPlayerControls(
             mediaTitle = mediaTitle,
             onBackClick = onBackPress,
+            onTitleClick = if (!isPrivateIntent) ({ showQueueSheet = true }) else null,
           )
         }
         // Top right controls
@@ -514,6 +722,11 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
             ?.isNotEmpty() == true
           val isQualityVisible = originalUrl != null &&
             (hasHeights || needsYtDlp(originalUrl))
+          val isDownloadVisible = !isTorrentIntent && !isPrivateIntent && (
+            originalUrl != null ||
+              currentUriString?.startsWith("http://", ignoreCase = true) == true ||
+              currentUriString?.startsWith("https://", ignoreCase = true) == true
+            )
           TopRightPlayerControls(
             decoder = decoder,
             onDecoderClick = playerManager.video::cycleDecoder,
@@ -524,6 +737,8 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
             onSubtitlesLongClick = { onOpenPanel(Panels.SubtitleSettings) },
             onAudioClick = { onOpenSheet(Sheets.AudioTracks) },
             onAudioLongClick = { onOpenPanel(Panels.AudioDelay) },
+            isDownloadVisible = isDownloadVisible,
+            onDownloadClick = { showDownloadDialog = true },
             isQualityVisible = isQualityVisible,
             onQualityClick = { onOpenSheet(Sheets.Quality) },
             onMoreClick = { onOpenSheet(Sheets.More) },
@@ -680,6 +895,26 @@ fun PlayerControls(viewModel: PlayerViewModel, onBackPress: () -> Unit, modifier
     }
     PlayerSheetsHost(viewModel, chapters, currentChapter, decoder, playbackSpeed, onOpenSheet, onOpenPanel)
     PlayerPanelsHost(viewModel, onOpenPanel)
+    if (showQueueSheet) {
+      QueuePickerSheet(
+        currentUriString = currentUriString,
+        onPlayItem = { item ->
+          showQueueSheet = false
+          playQueueItem(item)
+        },
+        onDismissRequest = { showQueueSheet = false },
+      )
+    }
+    if (showDownloadDialog) {
+      val downloadUrl = originalUrlExtra ?: currentUriString.orEmpty()
+      if (downloadUrl.isNotBlank()) {
+        DownloadCustomizeDialog(
+          url = downloadUrl,
+          suggestedTitle = mediaTitleForFeatures.takeIf(String::isNotBlank),
+          onDismiss = { showDownloadDialog = false },
+        )
+      }
+    }
   }
 }
 
@@ -781,6 +1016,14 @@ private fun PlayerSheetsHost(
   val mirror by playerManager.video.mirror.collectAsState()
   val flipVertical by playerManager.video.flipVertical.collectAsState()
   val ambientMode by playerManager.video.ambientMode.collectAsState()
+  val abLoopA by playerManager.video.abLoopA.collectAsState()
+  val abLoopB by playerManager.video.abLoopB.collectAsState()
+  val abLoopActive = abLoopA != null
+  val abLoopLabel = when {
+    abLoopA == null -> "A-B Loop"
+    abLoopB == null -> "Set B (${Utils.prettyTime(abLoopA!!.roundToInt())})"
+    else -> "Clear A-B"
+  }
 
   PlayerSheets(
     sheetShown = sheetShown,
@@ -852,6 +1095,9 @@ private fun PlayerSheetsHost(
     onPitchCorrectionChange = playerManager.audio::setPitchCorrection,
     pitchCorrection = pitchCorrection,
     onDismissRequest = { onOpenSheet(Sheets.None) },
+    abLoopActive = abLoopActive,
+    abLoopLabel = abLoopLabel,
+    onToggleAbLoop = playerManager.video::toggleAbLoop,
   )
 }
 

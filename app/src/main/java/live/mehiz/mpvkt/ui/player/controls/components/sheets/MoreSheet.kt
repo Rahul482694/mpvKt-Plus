@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.BlurOn
 import androidx.compose.material.icons.outlined.Camera
 import androidx.compose.material.icons.outlined.Flip
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -95,6 +96,9 @@ fun MoreSheet(
   onEnterFiltersPanel: () -> Unit,
   customButtons: ImmutableList<CustomButtonEntity>,
   modifier: Modifier = Modifier,
+  abLoopActive: Boolean = false,
+  abLoopLabel: String = "A-B Loop",
+  onToggleAbLoop: () -> Unit = {},
 ) {
   PlayerSheet(
     onDismissRequest,
@@ -224,6 +228,12 @@ fun MoreSheet(
             onDismissRequest()
             onTakeScreenshot()
           },
+        )
+        MoreToolTile(
+          label = abLoopLabel,
+          icon = Icons.Outlined.Repeat,
+          active = abLoopActive,
+          onClick = onToggleAbLoop,
         )
       }
 

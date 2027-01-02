@@ -159,6 +159,16 @@ class PlayerActivity : AppCompatActivity() {
             playerManager = service.playerManager,
             surfaceView = player,
           )
+          val liveStats by playerPreferences.liveStatsOverlay.changes()
+            .collectAsState(initial = playerPreferences.liveStatsOverlay.get())
+          val statsPage by service.playerManager.video.statisticsPage.collectAsState()
+          if (liveStats || statsPage == 1) {
+            live.mehiz.mpvkt.ui.player.controls.components.LiveStatsOverlay(
+              mpv = mpv,
+              visible = true,
+              modifier = Modifier.align(Alignment.TopStart),
+            )
+          }
           if (frameNavShown) {
             FrameNavOverlay(
               playerManager = service.playerManager,
@@ -168,6 +178,31 @@ class PlayerActivity : AppCompatActivity() {
             PlayerControls(
               viewModel = viewModel,
               onBackPress = ::finish,
+            )
+          }
+          val loadFailed by service.loadFailedState.collectAsState()
+          if (loadFailed) {
+            AlertDialog(
+              onDismissRequest = { finish() },
+              title = { Text("Could not play this video") },
+              text = {
+                Text(
+                  "This format or codec may not be supported by your hardware decoder. " +
+                    "Try switching to the software (SW) decoder, or check Settings → Extra format support " +
+                    "for optional subtitle fonts, shaders, and helper scripts.",
+                )
+              },
+              confirmButton = {
+                TextButton(
+                  onClick = {
+                    service.playerManager.video.setDecoder(Decoder.SW)
+                    service.play(intent)
+                  },
+                ) { Text("Try SW decoder") }
+              },
+              dismissButton = {
+                TextButton(onClick = { finish() }) { Text("Close") }
+              },
             )
           }
           resolveStatus?.let { status ->
@@ -293,7 +328,12 @@ class PlayerActivity : AppCompatActivity() {
           .launchIn(this)
 
         mpv.propFlow<Boolean>("eof-reached")
-          .filter { it == true && playerPreferences.closeAfterReachingEndOfVideo.get() }
+          .filter {
+            it == true &&
+              playerPreferences.closeAfterReachingEndOfVideo.get() &&
+              !playerPreferences.autoNextEpisode.get() &&
+              live.mehiz.mpvkt.queue.PlaybackQueue.nextInQueue(intent?.dataString) == null
+          }
           .onEach { finish() }
           .launchIn(this)
 

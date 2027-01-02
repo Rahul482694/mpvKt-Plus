@@ -66,6 +66,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -96,11 +97,17 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.database.entities.PlaybackStateEntity
+import live.mehiz.mpvkt.metadata.FullMediaDetails
+import live.mehiz.mpvkt.metadata.MediaDetailsClient
+import live.mehiz.mpvkt.privatefolder.PrivateVault
+import live.mehiz.mpvkt.ui.metadata.FullMediaDetailsDialog
 import live.mehiz.mpvkt.ui.theme.spacing
 import org.json.JSONArray
 import org.json.JSONObject
@@ -125,6 +132,7 @@ internal data class MediaSelectionBarState(
   val onMarkWatched: () -> Unit,
   val onMarkUnwatched: () -> Unit,
   val onFileInfo: () -> Unit,
+  val onMoveToPrivate: (() -> Unit)?,
   val onAllowAllFiles: (() -> Unit)?,
 )
 
@@ -243,6 +251,10 @@ internal fun MediaLibrary(
   var selectedUriList by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
   val selectedUris = selectedUriList.toSet()
   var infoItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
+  var fullDetailsTarget by remember { mutableStateOf<Triple<String, String, FullMediaDetails?>?>(null) }
+  var moveToPrivateConfirmItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
+  var moveToPrivateProgress by remember { mutableStateOf<Pair<String, Int>?>(null) }
+  val metadataJson = remember { Json { ignoreUnknownKeys = true } }
   var batchDeleteConfirmItems by remember { mutableStateOf<List<MediaLibraryItem>?>(null) }
   var batchDeleteReport by remember { mutableStateOf<String?>(null) }
   var renameItem by remember { mutableStateOf<MediaLibraryItem?>(null) }
@@ -437,6 +449,7 @@ internal fun MediaLibrary(
         goneList.forEach { item ->
           deleteLog("verify", item, "gone=true rowGone=true fileExists=false")
           App.graph.playbackStateRepository.deleteByTitle(item.name)
+          MediaDetailsClient.deleteCacheFor(context, item.name)
           NetworkHistory.list(context)
             .filter { it.url == item.uri.toString() }
             .forEach { NetworkHistory.remove(context, it.url) }
@@ -676,6 +689,7 @@ internal fun MediaLibrary(
   suspend fun migratePlaybackState(oldName: String, newName: String) {
     if (oldName == newName) return
     withContext(Dispatchers.IO) {
+      MediaDetailsClient.renameCache(context, oldName, newName)
       val repo = App.graph.playbackStateRepository
       val old = repo.getVideoDataByTitle(oldName)
       if (old != null) {
@@ -1100,6 +1114,17 @@ internal fun MediaLibrary(
   }
 
   val loadedItems = (state as? MediaLibraryState.Loaded)?.items.orEmpty()
+  LaunchedEffect(loadedItems.size) {
+    if (loadedItems.isEmpty() || !MediaDetailsClient.isOnWifi(context)) return@LaunchedEffect
+    withContext(Dispatchers.IO) {
+      MediaDetailsClient.pruneCache(context)
+      val candidates = loadedItems.take(6).filter { MediaDetailsClient.readCached(context, it.name) == null }
+      for (item in candidates) {
+        delay(600)
+        runCatching { MediaDetailsClient.fetchDetails(context, item.name, metadataJson) }
+      }
+    }
+  }
   val filteredItems = remember(loadedItems, query, sortBy, sortAsc, filterBy, playbackPositions) {
     val q = query.trim()
     val matched = loadedItems.filter { item ->
@@ -1239,6 +1264,14 @@ internal fun MediaLibrary(
           infoItem = it
           selectedUriList = emptyList()
         }
+      },
+      onMoveToPrivate = if (single != null && PrivateVault.isPinSet(context)) {
+        {
+          moveToPrivateConfirmItem = single
+          selectedUriList = emptyList()
+        }
+      } else {
+        null
       },
       onAllowAllFiles = allowAllFilesAction,
     )
@@ -1528,29 +1561,115 @@ internal fun MediaLibrary(
   }
 
   infoItem?.let { item ->
+    var prefetchedDetails by remember(item.name) {
+      mutableStateOf(MediaDetailsClient.readCached(context, item.name))
+    }
+    LaunchedEffect(item.name) {
+      if (prefetchedDetails == null) {
+        prefetchedDetails = runCatching {
+          MediaDetailsClient.fetchDetails(context, item.name, metadataJson)
+        }.getOrNull()
+      }
+    }
+    val detailsSummary = listOfNotNull(
+      "Name: ${item.name}",
+      (item.filePath ?: item.path)?.let { "Path: $it" },
+      "Size: ${item.size.asHumanReadableByteCountBin()}",
+      if (item.width > 0 && item.height > 0) {
+        "Resolution: ${item.width} x ${item.height}"
+      } else {
+        null
+      },
+      item.duration?.takeIf { it > 0 }?.let { "Duration: ${formatDuration(it)}" },
+      item.mimeType?.let { "Format: $it" },
+    ).joinToString("\n")
     AlertDialog(
       onDismissRequest = { infoItem = null },
       title = { Text("File info") },
       text = {
         Text(
-          listOfNotNull(
-            "Name: ${item.name}",
-            (item.filePath ?: item.path)?.let { "Path: $it" },
-            "Size: ${item.size.asHumanReadableByteCountBin()}",
-            if (item.width > 0 && item.height > 0) {
-              "Resolution: ${item.width} x ${item.height}"
-            } else {
-              null
-            },
-            item.duration?.takeIf { it > 0 }?.let { "Duration: ${formatDuration(it)}" },
-            item.mimeType?.let { "Format: $it" },
-          ).joinToString("\n"),
+          detailsSummary,
           modifier = Modifier.verticalScroll(rememberScrollState()),
         )
       },
       confirmButton = {
         TextButton(onClick = { infoItem = null }) { Text(stringResource(R.string.generic_ok)) }
       },
+      dismissButton = {
+        TextButton(onClick = {
+          val captured = prefetchedDetails
+          val capturedName = item.name
+          infoItem = null
+          fullDetailsTarget = Triple(capturedName, detailsSummary, captured)
+        }) { Text("Show full details") }
+      },
+    )
+  }
+  fullDetailsTarget?.let { (fileName, fileDetailsText, initialDetails) ->
+    FullMediaDetailsDialog(
+      fileName = fileName,
+      fileDetailsText = fileDetailsText,
+      initialDetails = initialDetails,
+      onDismiss = { fullDetailsTarget = null },
+    )
+  }
+  moveToPrivateConfirmItem?.let { item ->
+    AlertDialog(
+      onDismissRequest = { moveToPrivateConfirmItem = null },
+      title = { Text("Move to private folder?") },
+      text = {
+        Text(
+          "${item.name} will be encrypted into a single .mpvui file inside app-private storage " +
+            "and removed from public storage.\n\n" +
+            "Warning: uninstalling MPV UI or clearing app data permanently deletes private videos.",
+        )
+      },
+      confirmButton = {
+        TextButton(onClick = {
+          val target = item
+          moveToPrivateConfirmItem = null
+          moveToPrivateProgress = target.name to 0
+          scope.launch {
+            try {
+              PrivateVault.importVideo(
+                context = context,
+                sourceUri = target.uri,
+                originalName = target.name,
+                mimeType = target.mimeType ?: "video/mp4",
+                expectedSize = target.size,
+                durationMs = target.duration ?: 0L,
+                onProgress = { pct -> moveToPrivateProgress = target.name to pct },
+              )
+              MediaDetailsClient.deleteCacheFor(context, target.name)
+              moveToPrivateProgress = null
+              toast("Moved to private folder. Removing public copy…")
+              executeBatchDelete(listOf(target))
+            } catch (t: Throwable) {
+              moveToPrivateProgress = null
+              toast("Move to private failed: ${t.message ?: t.javaClass.simpleName}")
+            }
+          }
+        }) { Text("Move") }
+      },
+      dismissButton = {
+        TextButton(onClick = { moveToPrivateConfirmItem = null }) {
+          Text(stringResource(R.string.generic_cancel))
+        }
+      },
+    )
+  }
+  moveToPrivateProgress?.let { (name, pct) ->
+    AlertDialog(
+      onDismissRequest = {},
+      title = { Text("Encrypting video…") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+          LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth())
+          Text("$pct%", style = MaterialTheme.typography.labelMedium)
+        }
+      },
+      confirmButton = {},
     )
   }
   batchDeleteConfirmItems?.let { items ->

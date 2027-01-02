@@ -640,7 +640,9 @@ def main():
         # media rows must not be mistaken for it.
         tap_node(clickables[-1])
         time.sleep(3)
-        record("settings opens", find(dump("preferences"), text="Preferences") is not None)
+        prefs_tree = dump("preferences")
+        record("settings opens", find(prefs_tree, text="Preferences") is not None)
+        record("developer options hidden by default", find(prefs_tree, text="Developer options") is None)
         check_no_overflow("preferences")
         if tap_text("preferences", "Subtitles", wait=3):
             tree = dump("subtitle-preferences")
@@ -779,7 +781,7 @@ def main():
             more_tree = dump("more-sheet")
             tools_ok = all(
                 find(more_tree, text=lbl) is not None
-                for lbl in ("Frame Nav", "Mirror", "Flip Vert", "Ambient", "Screenshot")
+                for lbl in ("Frame Nav", "Mirror", "Flip Vert", "Ambient", "Screenshot", "A-B Loop")
             )
             record("more sheet shows all new tools", tools_ok)
             check_no_overflow("more-sheet")

@@ -89,6 +89,9 @@ fun PlayerSheets(
 
   onOpenPanel: (Panels) -> Unit,
   onDismissRequest: () -> Unit,
+  abLoopActive: Boolean = false,
+  abLoopLabel: String = "A-B Loop",
+  onToggleAbLoop: () -> Unit = {},
 ) {
   when (sheetShown) {
     Sheets.None -> {}
@@ -193,6 +196,9 @@ fun PlayerSheets(
         onDismissRequest = onDismissRequest,
         onEnterFiltersPanel = { onOpenPanel(Panels.VideoFilters) },
         customButtons = buttons,
+        abLoopActive = abLoopActive,
+        abLoopLabel = abLoopLabel,
+        onToggleAbLoop = onToggleAbLoop,
       )
     }
 

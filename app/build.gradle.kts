@@ -30,8 +30,8 @@ android {
     applicationId = "io.github.rahul482694.mpvkt"
     minSdk = 24
     targetSdk = 36
-    versionCode = 22
-    versionName = "1.1.20"
+    versionCode = 23
+    versionName = "1.1.21"
 
     vectorDrawables {
       useSupportLibrary = true
@@ -64,7 +64,7 @@ android {
   buildTypes {
     named("release") {
       isMinifyEnabled = true
-      isShrinkResources = false
+      isShrinkResources = true
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro",
@@ -106,6 +106,10 @@ android {
     }
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
+      excludes += "/META-INF/*.kotlin_module"
+      excludes += "/META-INF/versions/**"
+      excludes += "/google/protobuf/*.proto"
+      excludes += "/DebugProbesKt.bin"
     }
   }
   val abiCodes = mapOf(
@@ -124,6 +128,8 @@ android {
   }
   androidResources {
     generateLocaleConfig = true
+    // Strip ~80 unused AppCompat/Material translations while keeping all 7 app languages.
+    localeFilters += listOf("en", "es", "id", "ja-rJP", "pt-rBR", "ru", "zh-rCN")
   }
   // Compose Preview (AGP 9) renders from the unit-test resource APK
   testOptions {
@@ -185,7 +191,6 @@ dependencies {
   ksp(libs.room.compiler)
   implementation(libs.room.ktx)
 
-  implementation(libs.detekt.gradle.plugin)
   detektPlugins(libs.detekt.rules.compose)
   detektPlugins(libs.detekt.formatter)
 

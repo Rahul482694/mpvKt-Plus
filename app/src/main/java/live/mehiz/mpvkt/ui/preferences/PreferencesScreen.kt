@@ -6,8 +6,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Gesture
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
@@ -23,12 +25,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import kotlinx.serialization.Serializable
+import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
+import live.mehiz.mpvkt.preferences.preference.collectAsState
 import live.mehiz.mpvkt.presentation.Screen
 import live.mehiz.mpvkt.ui.custombuttons.CustomButtonsScreen
+import live.mehiz.mpvkt.ui.download.DownloadsScreen
 import live.mehiz.mpvkt.ui.utils.LocalBackStack
 import me.zhanghai.compose.preference.ProvidePreferenceLocals
 import me.zhanghai.compose.preference.preference
@@ -39,6 +45,7 @@ object PreferencesScreen : Screen {
   @Composable
   override fun Content() {
     val backstack = LocalBackStack.current
+    val devEnabled by App.graph.playerPreferences.developerOptionsEnabled.collectAsState()
     Scaffold(
       topBar = {
         TopAppBar(
@@ -114,6 +121,20 @@ object PreferencesScreen : Screen {
             onClick = { backstack.add(YtDlpPreferencesScreen) },
           )
           preference(
+            key = "downloads",
+            title = { Text("Downloads") },
+            summary = { Text("Download queue, history, pause/resume, completed files") },
+            icon = { Icon(Icons.Outlined.Download, null) },
+            onClick = { backstack.add(DownloadsScreen) },
+          )
+          preference(
+            key = "extraFormats",
+            title = { Text("Extra format support") },
+            summary = { Text("Optional downloadable font, shader & script packs") },
+            icon = { Icon(Icons.Outlined.Extension, null) },
+            onClick = { backstack.add(ExtraFormatsScreen) },
+          )
+          preference(
             key = "localServer",
             title = { Text("Local server") },
             summary = { Text("Broadcast videos over Wi-Fi with a custom .local name (read-only)") },
@@ -122,11 +143,20 @@ object PreferencesScreen : Screen {
           )
           preference(
             key = "advanced",
-            title = { Text(text = stringResource(R.string.pref_advanced)) },
+            title = { Text(text = stringResource(id = R.string.pref_advanced)) },
             summary = { Text(text = stringResource(id = R.string.pref_advanced_summary)) },
             icon = { Icon(Icons.Outlined.Code, null) },
             onClick = { backstack.add(AdvancedPreferencesScreen) },
           )
+          if (devEnabled) {
+            preference(
+              key = "developerOptions",
+              title = { Text("Developer options") },
+              summary = { Text("Stats HUD, mpv.conf, yt-dlp runner, logs, caches, resets") },
+              icon = { Icon(Icons.Outlined.Build, null) },
+              onClick = { backstack.add(DeveloperOptionsScreen) },
+            )
+          }
           preference(
             key = "about",
             title = { Text(text = stringResource(id = R.string.pref_about_title)) },

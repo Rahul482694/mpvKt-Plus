@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Subtitles
@@ -28,6 +29,9 @@ fun TopRightPlayerControls(
   // audio
   onAudioClick: () -> Unit,
   onAudioLongClick: () -> Unit,
+  // download: only for network/yt-dlp streams
+  isDownloadVisible: Boolean = false,
+  onDownloadClick: () -> Unit = {},
   // quality: only for yt-dlp-resolved streams with selectable heights.
   // Local files and direct links behave like local media: no button.
   isQualityVisible: Boolean = false,
@@ -66,6 +70,13 @@ fun TopRightPlayerControls(
       onClick = onAudioClick,
       onLongClick = onAudioLongClick,
     )
+    if (isDownloadVisible) {
+      ControlsButton(
+        Icons.Default.Download,
+        title = "Download",
+        onClick = onDownloadClick,
+      )
+    }
     if (isQualityVisible) {
       ControlsButton(
         Icons.Default.HighQuality,

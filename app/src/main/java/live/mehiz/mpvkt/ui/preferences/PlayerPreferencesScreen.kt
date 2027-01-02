@@ -100,6 +100,20 @@ object PlayerPreferencesScreen : Screen {
             onValueChange = preferences.closeAfterReachingEndOfVideo::set,
             title = { Text(text = stringResource(id = R.string.pref_player_close_after_eof)) },
           )
+          val autoNextEpisode by preferences.autoNextEpisode.collectAsState()
+          SwitchPreference(
+            value = autoNextEpisode,
+            onValueChange = preferences.autoNextEpisode::set,
+            title = { Text("Auto-next episode") },
+            summary = { Text("Play the next video in the same folder automatically when one finishes") },
+          )
+          val skipIntroOutro by preferences.skipIntroOutro.collectAsState()
+          SwitchPreference(
+            value = skipIntroOutro,
+            onValueChange = preferences.skipIntroOutro::set,
+            title = { Text("Skip Intro / Outro buttons") },
+            summary = { Text("Show Netflix-style Skip buttons when timings are found automatically") },
+          )
           val rememberBrightness by preferences.rememberBrightness.collectAsState()
           SwitchPreference(
             value = rememberBrightness,

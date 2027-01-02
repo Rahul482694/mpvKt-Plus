@@ -56,4 +56,8 @@ class PlayerPreferences(preferenceStore: PreferenceStore) {
 
   val primaryCustomButtonId = preferenceStore.getInt("player_custom_button_id", 0)
   val ambientMode = preferenceStore.getBoolean("ambient_mode", false)
+  val autoNextEpisode = preferenceStore.getBoolean("auto_next_episode", true)
+  val skipIntroOutro = preferenceStore.getBoolean("skip_intro_outro", true)
+  val developerOptionsEnabled = preferenceStore.getBoolean("developer_options_enabled", false)
+  val liveStatsOverlay = preferenceStore.getBoolean("live_stats_overlay", false)
 }

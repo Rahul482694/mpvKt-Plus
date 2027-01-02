@@ -5,8 +5,11 @@ import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
@@ -79,18 +83,22 @@ import kotlinx.serialization.Serializable
 import live.mehiz.mpvkt.App
 import live.mehiz.mpvkt.R
 import live.mehiz.mpvkt.presentation.Screen
+import live.mehiz.mpvkt.privatefolder.PrivateVault
 import live.mehiz.mpvkt.torrent.PreparedTorrent
 import live.mehiz.mpvkt.torrent.TorrentStreamEngine
 import live.mehiz.mpvkt.torrent.TorrentVideoFile
+import live.mehiz.mpvkt.ui.download.DownloadCustomizeDialog
 import live.mehiz.mpvkt.ui.player.PlayerActivity
 import live.mehiz.mpvkt.ui.preferences.PreferencesScreen
+import live.mehiz.mpvkt.ui.privatefolder.PrivateFolderScreen
+import live.mehiz.mpvkt.ui.privatefolder.PrivatePinDialog
 import live.mehiz.mpvkt.ui.utils.LocalBackStack
 
 private enum class OpenLinkMode { Direct, YtDlp, Torrent }
 
 @Serializable
 object HomeScreen : Screen {
-  @OptIn(ExperimentalMaterial3Api::class)
+  @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
   @Composable
   override fun Content() {
     val context = LocalContext.current
@@ -108,6 +116,8 @@ object HomeScreen : Screen {
     var appUpdate by remember { mutableStateOf<AppRelease?>(null) }
     var selectionBar by remember { mutableStateOf<MediaSelectionBarState?>(null) }
     var showSelectionMenu by remember { mutableStateOf(false) }
+    var showPrivatePin by remember { mutableStateOf(false) }
+    var downloadTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     LaunchedEffect(Unit) { appUpdate = checkForAppUpdate(context); prewarmYtDlp(context) }
 
     var pendingTorrent by remember { mutableStateOf<PreparedTorrent?>(null) }
@@ -383,6 +393,12 @@ object HomeScreen : Screen {
                       onClick = { showSelectionMenu = false; bar.onRename() },
                     )
                   }
+                  bar.onMoveToPrivate?.let { onMoveToPrivate ->
+                    DropdownMenuItem(
+                      text = { Text("Move to private") },
+                      onClick = { showSelectionMenu = false; onMoveToPrivate() },
+                    )
+                  }
                 } else {
                   DropdownMenuItem(
                     text = { Text("Mark as watched") },
@@ -404,7 +420,17 @@ object HomeScreen : Screen {
           )
         } else {
           TopAppBar(
-            title = { Text(text = stringResource(id = R.string.app_name)) },
+            title = {
+              Text(
+                text = stringResource(id = R.string.app_name),
+                modifier = Modifier.combinedClickable(
+                  interactionSource = remember { MutableInteractionSource() },
+                  indication = null,
+                  onClick = {},
+                  onLongClick = { showPrivatePin = true },
+                ),
+              )
+            },
             actions = {
               IconButton(onClick = { documentPicker.launch(arrayOf("*/*")) }) {
                 Icon(
@@ -652,6 +678,21 @@ object HomeScreen : Screen {
                         modifier = Modifier.size(18.dp),
                       )
                     }
+                    if (!TorrentStreamEngine.isMagnetLink(link.url) &&
+                      (link.url.startsWith("http://", ignoreCase = true) ||
+                        link.url.startsWith("https://", ignoreCase = true))
+                    ) {
+                      IconButton(
+                        enabled = !resolving,
+                        onClick = { downloadTarget = link.url to link.title },
+                      ) {
+                        Icon(
+                          Icons.Filled.Download,
+                          contentDescription = "Download",
+                          modifier = Modifier.size(18.dp),
+                        )
+                      }
+                    }
                     IconButton(
                       onClick = {
                         NetworkHistory.remove(context, link.url)
@@ -671,11 +712,24 @@ object HomeScreen : Screen {
           }
         },
         confirmButton = {
-          TextButton(
-            onClick = { openNetworkLink(uri.text.toString(), activeMode) },
-            enabled = uri.text.isNotBlank() && isUrlValid && !resolving,
-          ) {
-            Text(stringResource(R.string.home_open_url))
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (activeMode != OpenLinkMode.Torrent &&
+              (candidateUrl.startsWith("http://", ignoreCase = true) ||
+                candidateUrl.startsWith("https://", ignoreCase = true))
+            ) {
+              TextButton(
+                onClick = { downloadTarget = candidateUrl to null },
+                enabled = isUrlValid && !resolving,
+              ) {
+                Text("Download")
+              }
+            }
+            TextButton(
+              onClick = { openNetworkLink(uri.text.toString(), activeMode) },
+              enabled = uri.text.isNotBlank() && isUrlValid && !resolving,
+            ) {
+              Text(stringResource(R.string.home_open_url))
+            }
           }
         },
         dismissButton = {
@@ -754,6 +808,37 @@ object HomeScreen : Screen {
         },
       )
     }
+    if (showPrivatePin) {
+      val pinSet = remember(showPrivatePin) { PrivateVault.isPinSet(context) }
+      PrivatePinDialog(
+        title = if (pinSet) "Private Folder" else "Set Private PIN",
+        subtitle = if (pinSet) "Enter 4-digit PIN" else "Choose a 4-digit PIN to create your hidden folder",
+        onPinEntered = { entered ->
+          if (!pinSet) {
+            PrivateVault.setPin(context, entered)
+            showPrivatePin = false
+            backstack.add(PrivateFolderScreen)
+            true
+          } else if (PrivateVault.verifyPin(context, entered)) {
+            showPrivatePin = false
+            backstack.add(PrivateFolderScreen)
+            true
+          } else {
+            // Wrong PIN returns straight to home revealing nothing.
+            showPrivatePin = false
+            true
+          }
+        },
+        onDismiss = { showPrivatePin = false },
+      )
+    }
+    downloadTarget?.let { (url, suggestedTitle) ->
+      DownloadCustomizeDialog(
+        url = url,
+        suggestedTitle = suggestedTitle,
+        onDismiss = { downloadTarget = null },
+      )
+    }
   }
 
   private fun formatSize(bytes: Long): String {
@@ -794,6 +879,7 @@ object HomeScreen : Screen {
 
   const val EXTRA_ORIGINAL_URL = "mpvkt_original_url"
   const val EXTRA_IS_TORRENT = "mpvkt_is_torrent"
+  const val EXTRA_IS_PRIVATE = "mpvkt_is_private"
   const val EXTRA_AUDIO_URL = "mpvkt_audio_url"
   const val EXTRA_AUDIO_URLS = "mpvkt_audio_urls"
   const val EXTRA_AUDIO_TITLES = "mpvkt_audio_titles"

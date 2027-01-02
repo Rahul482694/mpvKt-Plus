@@ -1,0 +1,13 @@
+- Optional extra format support packs in Settings (international subtitle fonts, Anime4K shaders, and autocrop script), downloadable on demand with sizes, progress, and delete.
+- Smaller APK size via resource shrinking, locale filtering (keeping all 7 app languages), metadata cleanup, and removing an unused Gradle plugin dependency.
+- A-B repeat loop inside the player More menu with A/B markers on the seek bar.
+- Remember playback speed per video alongside subtitle delay and track choices.
+- In-app yt-dlp downloader (from the player top bar, Open URL dialog, and Recent links) with quality/codec/audio/subtitle/filename/folder customisation, background notification with pause/resume/cancel, and queue/history screen.
+- Playlist queue (tap playing video title to pick and order videos with 1, 2, 3 badges, persisted across restarts) and natural-order same-folder auto-next episode (Next/Prev buttons hidden for single videos).
+- Hidden private folder locked by a 4-digit PIN (long-press the MPV UI title on Home) storing single-file AES-256-CTR encrypted .mpvui videos playable on the fly with seeking.
+- Netflix-style automatic Skip Intro/Recap/Outro buttons using embedded chapters, TheIntroDB, and AniSkip (never auto-skips, 3-second auto-hide, reappears with controls during the window).
+- Hidden Developer options (tap version 7 times in Settings -> About) with live stats toggle, mpv.conf editor, logs export, yt-dlp command runner, cache clear tools, and update dialog preview.
+- Full movie/show/episode details in File info (poster, rating, genres, plot, director, cast photos, episode stills) with 30 MB / 7-day cache and Wi-Fi prefetch.
+- Fixed Ambient/dynamic lighting flickering darker/lighter, glitching over stats text, missing on pause/load, and appearing partial or corner-only across portrait/landscape rotations.
+- Fixed update dialog showing raw markdown tables, SHA hashes, commit hashes, and package metadata — replaced with a clean newspaper layout and persistent per-version Later dismissal.
+- Fixed playback failures leaving users stuck by offering a software decoder retry and pointing to Extra format support.

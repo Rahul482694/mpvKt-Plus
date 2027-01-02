@@ -129,6 +129,22 @@ jobs:
           cp "$ARM64" "MPV-UI-$TAG-arm64-v8a.apk"
           cp "$ARMV7" "MPV-UI-$TAG-armeabi-v7a.apk"
           {
+            CHANGELOG_FILE=$(ls -1 fastlane/metadata/android/en-US/changelogs/*.txt 2>/dev/null | sort -V | tail -n 1 || true)
+            echo "## What's New"
+            if [ -n "$CHANGELOG_FILE" ] && [ -f "$CHANGELOG_FILE" ]; then
+              grep -iEv "^- (fix|fixed)" "$CHANGELOG_FILE" | grep "^- " || echo "- Improvements and new features."
+              echo
+              echo "## Bug Fixes"
+              grep -iE "^- (fix|fixed)" "$CHANGELOG_FILE" || echo "- General stability and performance improvements."
+            else
+              echo "- Improvements and new features."
+              echo
+              echo "## Bug Fixes"
+              echo "- General stability and performance improvements."
+            fi
+            echo
+            echo "---"
+            echo
             echo "Signed build of MPV UI."
             echo
             echo "| File | sha256 |"

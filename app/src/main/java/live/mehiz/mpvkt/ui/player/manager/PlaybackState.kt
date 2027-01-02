@@ -35,6 +35,7 @@ class PlaybackState(
 ) {
   val paused: StateFlow<Boolean> = mpv.propFlow("pause", true)
   val pausedForCache: StateFlow<Boolean> = mpv.propFlow("paused-for-cache", false)
+  val eofReached: StateFlow<Boolean> = mpv.propFlow("eof-reached", false)
   val position: StateFlow<Int> = mpv.propFlow("time-pos", 0)
   val duration: StateFlow<Int> = mpv.propFlow("duration", 0)
   val speed: StateFlow<Float> = mpv.propFlow("speed", preferences.defaultSpeed.get())

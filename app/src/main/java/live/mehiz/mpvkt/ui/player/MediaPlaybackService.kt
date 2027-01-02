@@ -112,6 +112,9 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   /** Emits when playback was stopped from outside the activity (notification, media session). */
   val closeRequests = _closeRequests.asSharedFlow()
 
+  private val _loadFailedState = kotlinx.coroutines.flow.MutableStateFlow(false)
+  val loadFailedState: kotlinx.coroutines.flow.StateFlow<Boolean> = _loadFailedState
+
   var fileName = ""
     private set
   private var originalUrl: String? = null
@@ -207,6 +210,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       mpv.propFlow<Double>("secondary-sub-delay").drop(1),
       mpv.propFlow<Double>("sub-speed").drop(1),
       mpv.propFlow<Double>("audio-delay").drop(1),
+      mpv.propFlow<Double>("speed").drop(1),
     )
       .onEach { scheduleSaveState() }
       .launchIn(scope)
@@ -264,6 +268,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     ioScope.cancel()
     runCatching { unregisterReceiver(noisyReceiver) }
     live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
+    live.mehiz.mpvkt.privatefolder.PrivateVault.stopPlaybackProxy()
     mediaSession.release()
     abandonAudioFocus()
     playerManager.thumbnailer.close {
@@ -278,9 +283,14 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     if (!intent.getBooleanExtra(HomeScreen.EXTRA_IS_TORRENT, false)) {
       live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
     }
+    if (!intent.getBooleanExtra(HomeScreen.EXTRA_IS_PRIVATE, false)) {
+      live.mehiz.mpvkt.privatefolder.PrivateVault.stopPlaybackProxy()
+    }
+    playerManager.video.clearAbLoop()
     saveDebounceJob?.cancel()
     if (fileName.isNotBlank()) saveState()
     fileLoaded = false
+    _loadFailedState.value = false
     originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
     mediaThumbnail = null
     preloadedAudioUrl = null
@@ -312,6 +322,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     isStopping = true
     saveState()
     live.mehiz.mpvkt.torrent.TorrentStreamEngine.stopStream(deleteFiles = true)
+    live.mehiz.mpvkt.privatefolder.PrivateVault.stopPlaybackProxy()
     mediaSession.isActive = false
     if (fromOutside) _closeRequests.tryEmit(Unit)
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -377,7 +388,10 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     copyMPVScripts()
     copyMPVConfigFiles()
     // fonts can be lazily loaded
-    ioScope.launch { copyMPVFonts() }
+    ioScope.launch {
+      copyMPVFonts()
+      live.mehiz.mpvkt.formats.ExtraFormatPacks.syncIntoMpvCache(this@MediaPlaybackService)
+    }
 
     mpv = MPV(this)
     val configDir = filesDir.path
@@ -473,7 +487,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     }
 
     advancedPreferences.enabledStatisticsPage.get().let {
-      if (it != 0) {
+      if (it >= 2) {
         mpv.command("script-binding", "stats/display-stats-toggle")
         mpv.command("script-binding", "stats/display-page-$it")
       }
@@ -700,6 +714,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
       }
       // a cached stream address may have expired, resolve it again next time
       intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)?.let { forgetStream(this@MediaPlaybackService, it) }
+      _loadFailedState.value = true
       Toast.makeText(this@MediaPlaybackService, R.string.player_load_failed, Toast.LENGTH_LONG).show()
     }
   }
@@ -707,6 +722,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
   private fun onFileLoaded() {
     val intent = playIntent ?: return
     fileLoaded = true
+    _loadFailedState.value = false
     fileName = getFileName(intent)
     originalUrl = intent.getStringExtra(HomeScreen.EXTRA_ORIGINAL_URL)
     val hasExplicitPosition = intent.extras?.containsKey("position") == true
