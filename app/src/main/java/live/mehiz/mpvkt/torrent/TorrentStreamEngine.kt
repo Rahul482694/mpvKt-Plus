@@ -309,7 +309,7 @@ internal object TorrentStreamEngine {
           val peers = st.numPeers()
           val seeds = st.numSeeds()
           val rate = st.downloadPayloadRate().toLong().coerceAtLeast(0L)
-          val err = st.errorCode()?.let { if (it.value() != 0) it.message() else null }
+          val err = st.errorCode()?.let { if (it.isError) it.message else null }
           val statusText = when {
             err != null -> "Error: $err"
             done >= total && total > 0L -> "Buffered 100%"
